@@ -1,0 +1,442 @@
+"""The sidebar, driven through the fake binaryninjaui and PySide6 the way a user would."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+
+import pytest
+
+from helpers import open_fixture
+from trace_replay import bn_adapter as adapter
+from trace_replay.core.parser import READ, WRITE
+from trace_replay.core.rebase import AddressMap
+from trace_replay.core.session import TraceSession
+
+
+@pytest.fixture
+def sidebar(bn):
+    """The sidebar module, imported against the current fake binaryninjaui."""
+    sys.modules.pop("trace_replay.sidebar", None)
+    module = importlib.import_module("trace_replay.sidebar")
+    yield module
+    sys.modules.pop("trace_replay.sidebar", None)
+
+
+@pytest.fixture
+def controller():
+    return adapter.TraceController(follow=lambda: True, highlight=lambda: True)
+
+
+@pytest.fixture
+def view(bn):
+    bv = bn.BinaryView(start=0x400000, length=0x10000, arch="x86", symbols={"main": 0x401000})
+    bv.add_function(0x401000, 0x30)
+    return bv
+
+
+@pytest.fixture
+def loads():
+    return []
+
+
+@pytest.fixture
+def widget(sidebar, controller, view, loads):
+    assert sidebar.install(controller, loads.append)
+    import binaryninjaui
+
+    widget_type = binaryninjaui.Sidebar.types[-1]
+    assert widget_type.name() == "Tenet Trace" and not widget_type.icon().isNull()
+    assert widget_type.defaultLocation() == binaryninjaui.SidebarWidgetLocation.RightContent
+    assert widget_type.contextSensitivity() == binaryninjaui.SidebarContextSensitivity.SelfManagedSidebarContext
+    return widget_type.createWidget(None, view)
+
+
+def attach(controller, view) -> TraceSession:
+    session = TraceSession(open_fixture("x86_frame.trace", segment_steps=4), AddressMap(0, [(0x400000, 0x410000)]))
+    controller.attach(view, session)
+    return session
+
+
+def cell_text(table, row, column):
+    item = table.item(row, column)
+    return None if item is None else item.text()
+
+
+def test_empty_sidebar(widget):
+    assert widget.status.text().startswith("No trace loaded")
+    assert not any(button.isEnabled() for button in widget.navigation)
+    assert widget.registers.rowCount() == 0
+    assert cell_text(widget.memory, 0, 0) == ""
+    assert widget.title() == "Tenet Trace"
+
+
+def test_load_button_asks_the_plugin(widget, loads, view):
+    widget.load_button.click()
+    assert loads == [view]
+    widget.bv = None
+    widget.load_button.click()
+    assert widget.status.text() == "Open a binary first." and loads == [view]
+
+
+def test_attaching_a_trace_fills_the_views(widget, controller, view):
+    session = attach(controller, view)
+    assert widget.session is session
+    assert all(button.isEnabled() for button in widget.navigation)
+    assert widget.status.text().startswith("Step 0 of 20")
+    assert widget.registers.rowCount() == 9
+    assert cell_text(widget.registers, 0, 0) == "eax" and cell_text(widget.registers, 8, 1) == "0x00401000"
+    assert widget.step_box.maximum() == 20 and widget.step_box.value() == 0
+    assert widget.memory_address == 0x19FF74  # the stack pointer
+    assert widget.memory.verticalHeader().labels[0] == "0019ff70"
+
+
+def test_navigation_buttons(widget, controller, view):
+    session = attach(controller, view)
+    over_back, back, forward, over, previous_run, next_run, bookmark = widget.navigation
+    forward.click()
+    assert session.step == 1 and widget.status.text().startswith("Step 1 of 20")
+    back.click()
+    assert session.step == 0
+    session.seek(6)
+    over.click()
+    assert session.step == 13
+    over_back.click()
+    assert session.step == 6
+    bookmark.click()
+    assert 6 in session.bookmarks
+    session.seek(0)
+    session.set_focus(None)
+    next_run.click()  # the current instruction runs only once
+    assert "does not run after this step" in widget.status.text()
+    widget.notifyOffsetChanged(0x401018)
+    next_run.click()
+    assert session.step == 13
+    previous_run.click()
+    assert "does not run before this step" in widget.status.text()
+
+
+def test_execution_button_outside_the_binary(widget, controller, view):
+    session = attach(controller, view)
+    session.seek(19)
+    session.set_focus(None)
+    widget.navigation[5].click()
+    assert "outside the binary" in widget.status.text()
+
+
+def test_registers_refresh_and_changed_colour(widget, controller, view, sidebar):
+    session = attach(controller, view)
+    session.seek(11)
+    eax = widget.registers.item(0, 1)
+    assert eax.text() == "0x000007d0"
+    assert eax.foreground().color() == sidebar._color(sidebar.CHANGED)
+    ebx = widget.registers.item(1, 1)
+    assert ebx.foreground().color() != sidebar._color(sidebar.CHANGED)
+
+
+def test_register_double_click_shows_memory(widget, controller, view):
+    session = attach(controller, view)
+    session.seek(14)
+    widget.registers.cellDoubleClicked.emit(5, 1)  # esp
+    assert widget.memory_address == 0x19FF68 and session.watch == (0x19FF68, 1)
+    first = widget.memory.item(0, 8)  # 0x19ff68: written by this step
+    assert first.text() == "??" and "written by this instruction: d0" in first.toolTip()
+    widget.registers.cellDoubleClicked.emit(99, 1)  # outside the table: ignored
+
+
+def test_memory_colours(widget, controller, view, sidebar):
+    session = attach(controller, view)
+    session.seek(15)
+    widget.memory_address = 0x19FF60
+    widget.refresh()
+    read = widget.memory.item(0, 0xC)  # 0x19ff6c is read by step 15
+    assert read.text() == "2a" and read.background().color() == sidebar._color(sidebar.READ_COLOR, 110)
+    assert cell_text(widget.memory, 0, 16).endswith("*...")
+    session.seek(0)
+    widget.memory_address = 0x404000
+    widget.refresh()
+    inferred = widget.memory.item(0, 0)
+    assert inferred.text() == "e8" and inferred.foreground().color() == sidebar._color(sidebar.INFERRED_COLOR)
+
+
+def test_byte_click_selects_and_access_buttons_move(widget, controller, view, sidebar):
+    session = attach(controller, view)
+    widget.next_access.click()
+    assert "Click a byte" in widget.status.text()
+    widget.memory_address = 0x19FF60
+    widget.memory.cellClicked.emit(0, 0xC)
+    assert session.watch == (0x19FF6C, 1)
+    watched = widget.memory.item(0, 0xC)
+    assert watched.background().color() == sidebar._color(sidebar.EXECUTION, 70)
+    widget.next_access.click()
+    assert session.step == 3
+    widget.kind.setCurrentIndex(2)  # reads
+    widget.next_access.click()
+    assert session.step == 15
+    widget.next_access.click()
+    assert "No read of 0x19ff6c after this step." == widget.status.text()
+    widget.previous_access.click()
+    assert session.step == 15 and widget.status.text() == "No read of 0x19ff6c before this step."
+    widget.kind.setCurrentIndex(0)
+    widget.previous_access.click()
+    assert session.step == 3
+    widget.memory.cellClicked.emit(0, 16)  # the ASCII column selects nothing
+    assert session.watch == (0x19FF6C, 1)
+
+
+def test_address_box(widget, controller, view):
+    session = attach(controller, view)
+    widget.address.setText("esp")
+    widget.address.returnPressed.emit()
+    assert widget.memory_address == 0x19FF74
+    widget.address.setText("0x404000")
+    widget.address.returnPressed.emit()
+    assert widget.memory_address == 0x404000 and session.watch == (0x404000, 1)
+    widget.address.setText("main")
+    widget.address.returnPressed.emit()
+    assert widget.memory_address == 0x401000
+    widget.address.setText("no such thing")
+    widget.address.returnPressed.emit()
+    assert "not an address" in widget.status.text()
+
+
+def test_step_box(widget, controller, view):
+    session = attach(controller, view)
+    widget.step_box.setValue(9)
+    widget.step_box.editingFinished.emit()
+    assert session.step == 9
+
+
+def test_timeline_paints_and_seeks(widget, controller, view, sidebar):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QPainter
+
+    painter = QPainter()
+    widget.timeline.paint(painter)
+    assert painter.ops == [("fillRect", 0, 0, 300, 40, sidebar._color(sidebar.BACKGROUND))]
+    session = attach(controller, view)
+    session.set_focus(0x401018)
+    session.set_watch(0x19FF6C, 4)
+    session.toggle_bookmark()
+    widget.timeline.resize(21, 30)
+    painter = QPainter()
+    widget.timeline.paint(painter)
+    colours = [op[5] for op in painter.ops]
+    for name in ("BACKGROUND", "MAPPED", "UNMAPPED", "EXECUTION", "WRITE_COLOR", "READ_COLOR", "BOOKMARK", "CURSOR"):
+        assert sidebar._color(getattr(sidebar, name)) in colours, name
+
+    class Mouse:
+        def __init__(self, x, pressed=True):
+            self._x, self._pressed = x, pressed
+
+        def position(self):
+            return QPointF(self._x, 5)
+
+        def buttons(self):
+            return Qt.MouseButton.LeftButton if self._pressed else Qt.MouseButton.NoButton
+
+    widget.timeline.mousePressEvent(Mouse(10))
+    assert session.step == 10
+    widget.timeline.mouseMoveEvent(Mouse(20))
+    assert session.step == 20
+    widget.timeline.mouseMoveEvent(Mouse(5, pressed=False))
+    assert session.step == 20
+
+    class Wheel:
+        def __init__(self, delta):
+            self._delta = delta
+
+        def angleDelta(self):  # noqa: N802
+            return QPoint(0, self._delta)
+
+    widget.timeline.wheelEvent(Wheel(120))
+    assert session.step == 19
+    widget.timeline.wheelEvent(Wheel(-120))
+    assert session.step == 20
+    widget.timeline.paintEvent(None)  # paints with its own painter
+
+
+def test_timeline_without_a_trace_ignores_input(widget):
+    from PySide6.QtCore import QPoint, QPointF
+
+    class Event:
+        def position(self):
+            return QPointF(3, 3)
+
+        def angleDelta(self):  # noqa: N802
+            return QPoint(0, 1)
+
+    widget.timeline.mousePressEvent(Event())
+    widget.timeline.wheelEvent(Event())
+
+
+def test_view_changes(bn, widget, controller, view):
+    import binaryninjaui
+
+    session = attach(controller, view)
+    other = bn.BinaryView(start=0x140000000)
+    widget.notifyViewChanged(binaryninjaui.ViewFrame(other))
+    assert widget.bv is other and widget.session is None
+    widget.notifyViewChanged(binaryninjaui.ViewFrame(view))
+    assert widget.session is session
+    widget.notifyViewChanged(None)
+    assert widget.bv is None and widget.status.text() == "Open a binary to explore a trace."
+
+    class BrokenFrame:
+        def getCurrentViewInterface(self):  # noqa: N802
+            raise RuntimeError("closing")
+
+    widget.notifyViewChanged(BrokenFrame())
+    assert widget.bv is None
+    widget.notifyOffsetChanged(0x401000)  # no trace: ignored
+
+
+def test_detaching_clears_the_views(widget, controller, view):
+    attach(controller, view)
+    controller.detach(view)
+    assert widget.session is None and widget.registers.rowCount() == 0
+    assert widget.status.text().startswith("No trace loaded")
+
+
+def test_other_views_do_not_disturb(bn, widget, controller, view):
+    other = bn.BinaryView(start=0x140000000)
+    controller.attach(other, TraceSession(open_fixture("x64_wtf.trace")))
+    assert widget.session is None
+
+
+def test_action_failures_show_in_the_status_line(bn, widget, controller, view, monkeypatch):
+    session = attach(controller, view)
+
+    def broken():
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(session, "step_forward", broken)
+    widget.navigation[2].click()
+    assert widget.status.text() == "Failed: kaboom"
+    assert bn.logged("error", "the sidebar action failed")
+
+
+def test_a_huge_address_or_a_failed_redraw_keeps_the_sidebar_subscribed(bn, widget, controller, view, monkeypatch):
+    """The session drops listeners that raise: the sidebar used to go deaf after either of these."""
+    session = attach(controller, view)
+    widget.address.setText("0x10000000000000000")  # 2**64
+    widget.address.returnPressed.emit()
+    assert "outside the 64-bit address space" in widget.status.text()
+    original = session.memory_rows
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("segment 3 is corrupt")
+
+    monkeypatch.setattr(session, "memory_rows", broken)
+    session.seek(5)
+    assert widget.status.text() == "Failed: segment 3 is corrupt"
+    assert bn.logged("error", "the sidebar action failed")
+    monkeypatch.setattr(session, "memory_rows", original)
+    session.seek(10)
+    assert session.listener_errors == [] and widget.step_box.value() == 10
+    assert widget.status.text().startswith("Step 10 of 20")
+
+
+def test_the_status_line_says_when_the_memory_search_stopped(widget, controller, view, sidebar):
+    from helpers import open_text
+
+    text = "eax=0x0,eip=0x10\n" + "".join(f"eip={0x10 + i:#x},mw=0x1000:{i & 0xFF:02x}\n" for i in range(1, 600))
+    session = TraceSession(open_text(text, segment_steps=1))
+    controller.attach(view, session)
+    widget.address.setText("0x1000")
+    widget.address.returnPressed.emit()
+    session.seek(300)
+    assert sidebar.INCOMPLETE_TEXT not in widget.status.text()
+    session.seek(599)  # 599 one-step segments back: past the search limit of 512
+    assert widget.status.text().endswith(sidebar.INCOMPLETE_TEXT) and cell_text(widget.memory, 0, 1) == "??"
+
+
+def test_session_without_stack_pointer(widget, controller, view):
+    from helpers import open_text
+
+    session = TraceSession(open_text("pc=0x10,a0=0x1\npc=0x14\n", detect_lines=1))
+    controller.attach(view, session)
+    assert widget.memory_address is None and cell_text(widget.memory, 0, 0) == ""
+    widget._access(True)
+    assert "Click a byte" in widget.status.text()
+    widget.memory.cellClicked.emit(0, 0)
+    assert session.watch is None
+
+
+def test_actions_without_a_session_do_nothing(widget):
+    widget._access(True)
+    widget._step_entered()
+    widget._register_clicked(0)
+    widget._address_entered()
+    widget._byte_clicked(0, 0)
+    assert widget._default_memory_address() is None
+
+
+def test_install_failure_is_logged(bn, sidebar, controller, monkeypatch):
+    import binaryninjaui
+
+    def refuse(widget_type):
+        raise RuntimeError("sidebar unavailable")
+
+    monkeypatch.setattr(binaryninjaui.Sidebar, "addSidebarWidgetType", staticmethod(refuse))
+    assert sidebar.install(controller, lambda bv: None) is False
+    assert bn.logged("warn", "could not add the Tenet Trace sidebar")
+
+
+def test_fixed_font_fallback(sidebar, monkeypatch):
+    def broken(kind):
+        raise RuntimeError("no font database")
+
+    monkeypatch.setattr(sidebar.QFontDatabase, "systemFont", staticmethod(broken))
+    assert sidebar._fixed_font().family() == "Courier"
+
+
+def test_sidebar_cannot_load_headless(bn):
+    bn.set_ui_enabled(False)
+    sys.modules.pop("trace_replay.sidebar", None)
+    with pytest.raises(bn.UIPluginInHeadlessError):
+        importlib.import_module("trace_replay.sidebar")
+    sys.modules.pop("trace_replay.sidebar", None)
+
+
+def test_kinds_offered_match_the_access_kinds(sidebar):
+    assert [kind for _, kind in sidebar.KIND_CHOICES] == [READ | WRITE, WRITE, READ]
+
+
+def test_closing_a_file_closes_its_trace(bn, widget, controller, view):
+    import binaryninjaui
+
+    attach(controller, view)
+    (watcher,) = [item for item in binaryninjaui.UIContext.notifications
+                  if isinstance(item, binaryninjaui.UIContextNotification)]
+    other = bn.BinaryView(start=0x140000000)
+    watcher.OnAfterCloseFile(None, binaryninjaui.FileContext(other.file), None)
+    assert controller.session(view) is not None  # another file: nothing happens
+
+    class Gone:
+        def getMetadata(self):  # noqa: N802
+            raise RuntimeError("deleted")
+
+    watcher.OnAfterCloseFile(None, Gone(), None)
+    watcher.OnAfterCloseFile(None, binaryninjaui.FileContext(view.file), None)
+    assert controller.session(view) is None and widget.session is None
+
+
+def test_close_watcher_failure_is_not_fatal(bn, sidebar, controller, monkeypatch):
+    import binaryninjaui
+
+    def refuse(notification):
+        raise RuntimeError("no notifications")
+
+    monkeypatch.setattr(binaryninjaui.UIContext, "registerNotification", staticmethod(refuse))
+    assert sidebar.install(controller, lambda bv: None) is True
+    assert bn.logged("warn", "traces will stay open until closed by hand")
+
+
+def test_cursor_moves_only_redraw_the_timeline(widget, controller, view):
+    session = attach(controller, view)
+    before = widget.timeline.updates
+    widget.status.setText("marker")
+    widget.notifyOffsetChanged(0x401018)
+    assert session.focus == 0x401018
+    assert widget.timeline.updates == before + 1 and widget.status.text() == "marker"

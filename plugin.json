@@ -1,0 +1,31 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Tenet Trace Explorer",
+  "type": [
+    "helper",
+    "ui"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Explore Tenet execution traces: timeline, registers, memory and accesses",
+  "longdescription": "Browse execution traces in the text format of the Tenet trace explorer (one line per instruction: changed registers, then `mr=`/`mw=`/`mrw=` memory accesses), as written by the Tenet Pin and QEMU tracers, what the fuzz (wtf), a PANDA-based tracer and others, against the binary open in Binary Ninja.\n\n* **Load Trace...** indexes the trace in the background, in one streaming pass with bounded memory, and keeps a compact cache next to it so that loading it again is fast. Plain or gzip-compressed text; x86, x86-64, ARM and AArch64 register sets (detected, or chosen in the settings).\n* The **Tenet Trace** sidebar shows a timeline of the whole trace (click or drag to move; code outside the binary is shaded; runs of the instruction at the cursor and accesses to the selected memory are marked), the registers at the current step (changed ones highlighted) and a memory view whose bytes are coloured when the current instruction reads or writes them.\n* Move by one instruction, **Step Over** calls (and back over returns), jump to the **Next Execution Here** / **Previous Execution Here** of an instruction, or to the previous/next read or write of any address (**Next Access to Address...**).\n* Traces of programs loaded at another address are rebased automatically (or with **Set Trace Base...**); the view follows and highlights the current instruction. Bookmarks and the rebase are saved in the database.\n\nAn independent implementation for Binary Ninja, not affiliated with the Tenet project. See the README for the details, the settings and the scripting interface.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

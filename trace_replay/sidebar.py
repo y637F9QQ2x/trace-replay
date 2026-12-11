@@ -1,0 +1,478 @@
+"""The Tenet Trace sidebar: timeline, registers and memory of the loaded trace.
+
+Imported only when Binary Ninja runs with its user interface (``binaryninjaui`` cannot be
+imported headless).  The widgets draw what :class:`~.core.session.TraceSession` hands
+them (register rows, hex rows, the timeline model) and forward clicks to it; there is
+no trace logic here.
+"""
+
+from __future__ import annotations
+
+import traceback
+from typing import Any, Callable, Optional
+
+import binaryninjaui as ui
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import bn_adapter as adapter
+from .core.model import INFERRED
+from .core.parser import READ, READ_WRITE, WRITE
+from .core.session import CHANGE_FOCUS
+from .core.textfmt import format_address
+
+__all__ = ("TITLE", "TraceSidebar", "TraceSidebarType", "TimelineWidget", "install")
+
+TITLE = "Tenet Trace"
+HEX_ROWS = 16
+HEX_WIDTH = 16
+KIND_CHOICES = (("Read or write", READ_WRITE), ("Write", WRITE), ("Read", READ))
+EMPTY_TEXT = "No trace loaded. Use Load... (or Plugins > Tenet Trace Explorer > Load Trace...)."
+INCOMPLETE_TEXT = "[memory: search limit reached, some ?? bytes may be known from further away]"
+
+BACKGROUND = (40, 40, 44)
+UNMAPPED = (26, 26, 30)
+MAPPED = (58, 70, 96)
+EXECUTION = (80, 180, 230)
+READ_COLOR = (90, 200, 120)
+WRITE_COLOR = (230, 90, 90)
+BOOKMARK = (240, 200, 60)
+CURSOR = (255, 160, 40)
+CHANGED = (230, 90, 90)
+INFERRED_COLOR = (140, 140, 150)
+
+
+def _color(rgb: tuple, alpha: int = 255) -> QColor:
+    return QColor(rgb[0], rgb[1], rgb[2], alpha)
+
+
+def _fixed_font() -> Any:
+    try:
+        return QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    except Exception:
+        return QFont("Courier")
+
+
+class TimelineWidget(QWidget):
+    """The whole trace left to right: code outside the binary shaded, markers, and the cursor."""
+
+    def __init__(self, owner: "TraceSidebar") -> None:
+        QWidget.__init__(self, owner)
+        self.owner = owner
+        self.setMinimumHeight(36)
+        self.setMouseTracking(True)
+        self.setToolTip("Click or drag to move through the trace; the wheel steps. Darker: code outside the "
+                        "binary. Blue: runs of the instruction at the cursor; red/green: writes/reads of the "
+                        "selected memory; yellow: bookmarks; orange: the current step.")
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802 (Qt callback)
+        painter = QPainter(self)
+        try:
+            self.paint(painter)
+        finally:
+            painter.end()
+
+    def paint(self, painter: Any) -> None:
+        width, height = max(1, self.width()), max(1, self.height())
+        painter.fillRect(0, 0, width, height, _color(BACKGROUND))
+        session = self.owner.session
+        if session is None:
+            return
+        model = session.timeline(width)
+        scale = width / model.buckets
+        third = max(1, height // 3)
+        for bucket in range(model.buckets):
+            left = int(bucket * scale)
+            span = max(1, int((bucket + 1) * scale) - left)
+            painter.fillRect(left, 0, span, height, _color(MAPPED if model.mapped[bucket] else UNMAPPED))
+            if model.executions[bucket]:
+                painter.fillRect(left, 0, span, third, _color(EXECUTION))
+            if model.writes[bucket]:
+                painter.fillRect(left, third, span, third, _color(WRITE_COLOR))
+            if model.reads[bucket]:
+                painter.fillRect(left, 2 * third, span, height - 2 * third, _color(READ_COLOR))
+        for bucket in model.bookmarks:
+            painter.fillRect(int(bucket * scale), 0, max(2, int(scale)), 4, _color(BOOKMARK))
+        painter.fillRect(int(model.cursor * scale), 0, max(2, int(scale)), height, _color(CURSOR))
+
+    def _seek(self, x: float) -> None:
+        session = self.owner.session
+        if session is None:
+            return
+        model = session.timeline(max(1, self.width()))
+        session.seek(model.step_at(x / max(1, self.width() - 1)))
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        self._seek(event.position().x())
+
+    def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._seek(event.position().x())
+
+    def wheelEvent(self, event: Any) -> None:  # noqa: N802
+        session = self.owner.session
+        if session is None:
+            return
+        if event.angleDelta().y() > 0:
+            session.step_backward()
+        else:
+            session.step_forward()
+
+
+class TraceSidebar(ui.SidebarWidget):
+    """The sidebar of one window; it follows the view that is shown."""
+
+    def __init__(self, name: str, frame: Any, data: Any, controller: Any, load: Callable[[Any], Any]) -> None:
+        ui.SidebarWidget.__init__(self, name)
+        self.controller = controller
+        self.load = load
+        self.bv = data
+        self.session: Any = None
+        self.memory_address: Optional[int] = None
+        self._names: tuple = ()
+        self._build()
+        controller.add_listener(self._attached)
+        self.bind()
+
+    # -- construction -----------------------------------------------------------------
+
+    def _button(self, text: str, tip: str, action: Callable[[], Any]) -> Any:
+        button = QPushButton(text, self)
+        button.setToolTip(tip)
+        button.clicked.connect(lambda *_args: self._run(action))
+        return button
+
+    def _build(self) -> None:
+        font = _fixed_font()
+        self.status = QLabel(EMPTY_TEXT, self)
+        self.status.setWordWrap(True)
+        self.load_button = self._button("Load...", "Load a Tenet trace for this binary", self._load)
+        self.navigation = [
+            self._button("Over ◀", "Step backward over a return (to its call)", lambda: self.session.step_over_backward()),
+            self._button("◀", "Step backward one instruction", lambda: self.session.step_backward()),
+            self._button("▶", "Step forward one instruction", lambda: self.session.step_forward()),
+            self._button("▶ Over", "Step forward over a call", lambda: self.session.step_over_forward()),
+            self._button("◀ Run", "Previous run of the instruction at the cursor (or the current one)",
+                         lambda: self._execution(False)),
+            self._button("Run ▶", "Next run of the instruction at the cursor (or the current one)",
+                         lambda: self._execution(True)),
+            self._button("★", "Bookmark this step (or remove its bookmark)", lambda: self.session.toggle_bookmark()),
+        ]
+        top = QHBoxLayout()
+        top.addWidget(self.load_button)
+        for button in self.navigation:
+            top.addWidget(button)
+        self.timeline = TimelineWidget(self)
+        self.step_box = QSpinBox(self)
+        self.step_box.setKeyboardTracking(False)
+        self.step_box.setToolTip("Step number: type one and press Enter")
+        self.step_box.editingFinished.connect(lambda: self._run(self._step_entered))
+        step_row = QHBoxLayout()
+        step_row.addWidget(QLabel("Step:", self))
+        step_row.addWidget(self.step_box)
+        self.registers = QTableWidget(0, 2, self)
+        self.registers.setHorizontalHeaderLabels(["Register", "Value"])
+        self.registers.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.registers.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.registers.verticalHeader().setVisible(False)
+        self.registers.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.registers.setFont(font)
+        self.registers.setToolTip("Double-click a value to show that address in the memory view")
+        self.registers.cellDoubleClicked.connect(lambda row, column: self._run(lambda: self._register_clicked(row)))
+        self.address = QLineEdit(self)
+        self.address.setPlaceholderText("Memory address (trace), e.g. 0x7ffe0010 or rsp")
+        self.address.returnPressed.connect(lambda: self._run(self._address_entered))
+        self.kind = QComboBox(self)
+        self.kind.addItems([label for label, _ in KIND_CHOICES])
+        self.previous_access = self._button("◀ Access", "Previous access of the selected memory", lambda: self._access(False))
+        self.next_access = self._button("Access ▶", "Next access of the selected memory", lambda: self._access(True))
+        memory_row = QHBoxLayout()
+        memory_row.addWidget(self.address)
+        memory_row.addWidget(self.kind)
+        memory_row.addWidget(self.previous_access)
+        memory_row.addWidget(self.next_access)
+        self.memory = QTableWidget(HEX_ROWS, HEX_WIDTH + 1, self)
+        self.memory.setHorizontalHeaderLabels([f"{column:x}" for column in range(HEX_WIDTH)] + ["ASCII"])
+        self.memory.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.memory.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.memory.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.memory.setFont(font)
+        self.memory.setToolTip("Green: read by this instruction; red: written (its new value in the tooltip); "
+                               "grey: first seen by a later read; ??: not shown by the trace yet. Click a byte to "
+                               "select it.")
+        self.memory.cellClicked.connect(lambda row, column: self._run(lambda: self._byte_clicked(row, column)))
+        layout = QVBoxLayout()
+        layout.addLayout(top)
+        layout.addWidget(self.timeline)
+        layout.addLayout(step_row)
+        layout.addWidget(self.registers)
+        layout.addLayout(memory_row)
+        layout.addWidget(self.memory)
+        layout.addWidget(self.status)
+        self.setLayout(layout)
+
+    # -- binding to the view's trace --------------------------------------------------
+
+    def bind(self) -> None:
+        """Follow the trace of the current view (or show that none is loaded)."""
+        session = self.controller.session(self.bv)
+        if session is not self.session:
+            if self.session is not None:
+                self.session.unsubscribe(self._changed)
+            self.session = session
+            self._names = ()
+            self.memory_address = None
+            if session is not None:
+                session.subscribe(self._changed)
+                self.memory_address = self._default_memory_address()
+        self.refresh()
+
+    def _attached(self, bv: Any) -> None:
+        if self.bv is not None and adapter.view_key(bv) == adapter.view_key(self.bv):
+            self.bind()
+
+    def notifyViewChanged(self, view_frame: Any) -> None:  # noqa: N802 (Binary Ninja callback)
+        data = None
+        if view_frame is not None:
+            try:
+                data = view_frame.getCurrentViewInterface().getData()
+            except Exception:
+                data = None
+        self.bv = data
+        self.bind()
+
+    def notifyOffsetChanged(self, offset: int) -> None:  # noqa: N802 (Binary Ninja callback)
+        if self.session is not None:
+            self.session.set_focus(offset)
+
+    def _changed(self, change: str) -> None:
+        # Through _run: the session drops a listener that raises, so a failed redraw shows
+        # in the status line and the sidebar stays subscribed.  A move of the cursor in
+        # the view only changes the run markers of the timeline.
+        self._run(self.timeline.update if change == CHANGE_FOCUS else self.refresh)
+
+    # -- actions --------------------------------------------------------------------
+
+    def _run(self, action: Callable[[], Any]) -> None:
+        """Run a button's action; a failure shows in the status line instead of escaping into Qt."""
+        try:
+            action()
+        except Exception as exc:
+            adapter.log_error(f"the sidebar action failed:\n{traceback.format_exc()}")
+            self.status.setText(f"Failed: {exc}")
+
+    def _load(self) -> None:
+        if self.bv is None:
+            self.status.setText("Open a binary first.")
+            return
+        self.load(self.bv)
+
+    def _note(self, text: str) -> None:
+        self.status.setText(text)
+
+    def _execution(self, forward: bool) -> None:
+        session = self.session
+        target = session.focus if session.focus is not None else session.view_pc()
+        if target is None:
+            self._note("The current instruction is outside the binary; click an instruction first.")
+            return
+        if session.go_to_execution(target, forward) is None:
+            self._note(f"{format_address(target)} does not run {'after' if forward else 'before'} this step.")
+
+    def _access(self, forward: bool) -> None:
+        session = self.session
+        if session is None:
+            return
+        if session.watch is None:
+            self._note("Click a byte in the memory view (or enter an address) first.")
+            return
+        address, length = session.watch
+        kind = KIND_CHOICES[max(0, self.kind.currentIndex())][1]
+        if session.go_to_access(address, forward, kind, length) is None:
+            label = KIND_CHOICES[max(0, self.kind.currentIndex())][0].lower()
+            self._note(f"No {label} of {format_address(address)} {'after' if forward else 'before'} this step.")
+
+    def _step_entered(self) -> None:
+        if self.session is not None:
+            self.session.seek(self.step_box.value())
+
+    def _register_clicked(self, row: int) -> None:
+        session = self.session
+        if session is None or not 0 <= row < len(self._names):
+            return
+        value = session.registers().values[row]
+        if value is not None:
+            self.memory_address = value
+            session.set_watch(value, 1)
+
+    def _address_entered(self) -> None:
+        session = self.session
+        if session is None:
+            return
+        text = self.address.text().strip()
+        state = session.registers()
+        lowered = text.lower()
+        if lowered in state.names and state.value(lowered) is not None:
+            address = state.value(lowered)
+        else:
+            try:
+                address = adapter.parse_address(self.bv, text, 0, session)
+            except ValueError as exc:
+                self._note(str(exc))
+                return
+        self.memory_address = address
+        session.set_watch(address, 1)
+
+    def _byte_clicked(self, row: int, column: int) -> None:
+        if self.session is None or self.memory_address is None or column >= HEX_WIDTH:
+            return
+        start = self.memory_address - self.memory_address % HEX_WIDTH
+        self.session.set_watch(start + row * HEX_WIDTH + column, 1)
+
+    def _default_memory_address(self) -> Optional[int]:
+        session = self.session
+        if session is None or session.db.sp_index < 0:
+            return None
+        return session.registers().values[session.db.sp_index]
+
+    # -- drawing ----------------------------------------------------------------------
+
+    def refresh(self) -> None:
+        session = self.session
+        for button in self.navigation + [self.previous_access, self.next_access]:
+            button.setEnabled(session is not None)
+        if session is None:
+            self.status.setText(EMPTY_TEXT if self.bv is not None else "Open a binary to explore a trace.")
+            self.registers.setRowCount(0)
+            self._names = ()
+            for row in range(HEX_ROWS):
+                for column in range(HEX_WIDTH + 1):
+                    self.memory.setItem(row, column, QTableWidgetItem(""))
+            self.timeline.update()
+            return
+        self.step_box.setRange(0, min(session.step_count - 1, 2**31 - 1))
+        self.step_box.setValue(min(session.step, 2**31 - 1))
+        self.status.setText(session.status())
+        self._draw_registers()
+        self._draw_memory()
+        self.timeline.update()
+
+    def _draw_registers(self) -> None:
+        rows = self.session.register_rows()
+        names = tuple(row.name for row in rows)
+        if names != self._names:
+            self.registers.setRowCount(len(rows))
+            for index, row in enumerate(rows):
+                self.registers.setItem(index, 0, QTableWidgetItem(row.name))
+                self.registers.setItem(index, 1, QTableWidgetItem(""))
+            self._names = names
+        for index, row in enumerate(rows):
+            item = self.registers.item(index, 1)
+            item.setText(row.text)
+            item.setForeground(_color(CHANGED) if row.changed else self.palette().text().color())
+
+    def _draw_memory(self) -> None:
+        session = self.session
+        if self.memory_address is None:
+            for row in range(HEX_ROWS):
+                for column in range(HEX_WIDTH + 1):
+                    self.memory.setItem(row, column, QTableWidgetItem(""))
+            return
+        rows = session.memory_rows(self.memory_address, HEX_ROWS, HEX_WIDTH)
+        if rows and not rows[0].complete:
+            self.status.setText(self.status.text() + "  " + INCOMPLETE_TEXT)
+        self.memory.setVerticalHeaderLabels([row.address_text for row in rows])
+        text_color = self.palette().text().color()
+        for index, row in enumerate(rows):
+            for column, cell in enumerate(row.cells):
+                item = QTableWidgetItem(cell.text)
+                if cell.access & WRITE:
+                    item.setBackground(_color(WRITE_COLOR, 110))
+                    if cell.after is not None:
+                        item.setToolTip(f"written by this instruction: {cell.after:02x}")
+                elif cell.access & READ:
+                    item.setBackground(_color(READ_COLOR, 110))
+                elif cell.watched:
+                    item.setBackground(_color(EXECUTION, 70))
+                item.setForeground(_color(INFERRED_COLOR) if cell.state == INFERRED else text_color)
+                self.memory.setItem(index, column, item)
+            self.memory.setItem(index, HEX_WIDTH, QTableWidgetItem(row.ascii))
+
+
+def _icon() -> Any:
+    """A 56x56 grayscale timeline icon (Binary Ninja tints it for the theme)."""
+    image = QImage(56, 56, QImage.Format.Format_RGB32)
+    image.fill(0)
+    painter = QPainter()
+    painter.begin(image)
+    white = QColor(255, 255, 255, 255)
+    painter.fillRect(4, 26, 48, 4, white)
+    for x, height in ((8, 14), (18, 22), (30, 10), (42, 18)):
+        painter.fillRect(x, 28 - height // 2, 4, height, white)
+    painter.end()
+    return image
+
+
+class TraceSidebarType(ui.SidebarWidgetType):
+    def __init__(self, controller: Any, load: Callable[[Any], Any]) -> None:
+        ui.SidebarWidgetType.__init__(self, _icon(), TITLE)
+        self.controller = controller
+        self.load = load
+
+    def createWidget(self, frame: Any, data: Any) -> Any:  # noqa: N802 (Binary Ninja callback)
+        return TraceSidebar(TITLE, frame, data, self.controller, self.load)
+
+    def defaultLocation(self) -> Any:  # noqa: N802
+        return ui.SidebarWidgetLocation.RightContent
+
+    def contextSensitivity(self) -> Any:  # noqa: N802
+        return ui.SidebarContextSensitivity.SelfManagedSidebarContext
+
+
+class FileCloseWatcher(ui.UIContextNotification):
+    """Closes the trace of a file (and its cache file handle) when Binary Ninja closes the file."""
+
+    def __init__(self, controller: Any) -> None:
+        ui.UIContextNotification.__init__(self)
+        self.controller = controller
+
+    def OnAfterCloseFile(self, context: Any, file: Any, frame: Any) -> None:  # noqa: N802 (Binary Ninja callback)
+        try:
+            key = file.getMetadata().session_id
+        except Exception:
+            return
+        self.controller.detach_key(key)
+
+
+_WATCHERS: list = []
+"""Keeps the notification objects alive for as long as Binary Ninja runs."""
+
+
+def install(controller: Any, load: Callable[[Any], Any]) -> bool:
+    """Register the sidebar type with Binary Ninja; ``load(bv)`` asks for a trace and loads it."""
+    try:
+        ui.Sidebar.addSidebarWidgetType(TraceSidebarType(controller, load))
+    except Exception:
+        adapter.log_warn(f"could not add the Tenet Trace sidebar:\n{traceback.format_exc()}")
+        return False
+    try:
+        watcher = FileCloseWatcher(controller)
+        ui.UIContext.registerNotification(watcher)
+        _WATCHERS.append(watcher)
+    except Exception:
+        adapter.log_warn(f"traces will stay open until closed by hand:\n{traceback.format_exc()}")
+    return True
