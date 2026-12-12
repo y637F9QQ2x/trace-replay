@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import random
+import tracemalloc
+
 import pytest
 
+from trace_replay.core import parser
 from trace_replay.core.parser import (
     ACCESS_KINDS,
+    MAX_LINE_BYTES,
+    MAX_LINE_FIELDS,
     MAX_VALUE,
     READ,
     READ_WRITE,
+    SPLIT_WINDOW,
     WRITE,
     ParseLimits,
     kind_name,
@@ -129,9 +136,47 @@ def test_limits_validation():
             ParseLimits(**{name: True})
     with pytest.raises(ValueError):
         ParseLimits(max_registers=65)
-    # one line's access records must fit in a cache segment
-    ParseLimits(max_line_bytes=256 << 20, max_access_bytes=128 << 20)
+    # one line's access records must fit in a cache segment (see test_core_hostile)
+    assert MAX_LINE_BYTES == 64 << 20 == ParseLimits().max_line_bytes
+    ParseLimits(max_line_bytes=MAX_LINE_BYTES, max_access_bytes=MAX_LINE_BYTES // 2)
     with pytest.raises(ValueError, match="max_line_bytes"):
-        ParseLimits(max_line_bytes=(256 << 20) + 1)
+        ParseLimits(max_line_bytes=MAX_LINE_BYTES + 1)
     with pytest.raises(ValueError, match="max_access_bytes"):
-        ParseLimits(max_access_bytes=(128 << 20) + 1)
+        ParseLimits(max_access_bytes=MAX_LINE_BYTES // 2 + 1)
+
+
+def test_long_lines_are_split_exactly_like_short_ones():
+    """The field-at-a-time split of a line over SPLIT_WINDOW gives what str.split gives."""
+    rng = random.Random(77)
+    cases = ["", ",", ",,", "a", "a,", ",a", "a,,b", "x" * (SPLIT_WINDOW + 5), "," * (SPLIT_WINDOW + 3),
+             "a," * SPLIT_WINDOW, "," + "b" * SPLIT_WINDOW + ",", "c" * SPLIT_WINDOW + ",d"]
+    for _ in range(200):
+        size = rng.choice((rng.randrange(0, 50), rng.randrange(SPLIT_WINDOW - 20, SPLIT_WINDOW + 3000)))
+        cases.append("".join(rng.choice("ab=,,, ") for _ in range(size)))
+    for line in cases:
+        assert list(parser._fields(line)) == line.split(","), len(line)
+        assert list(parser._field_iterator(line)) == line.split(","), len(line)
+
+
+def test_a_line_is_read_up_to_the_field_limit():
+    line = ",".join(f"r{index % 40}={index:#x}" for index in range(MAX_LINE_FIELDS + 10))
+    registers, accesses, bad = parse_line(line)
+    assert len(registers) == MAX_LINE_FIELDS and bad == 1 and accesses == []
+    assert registers[-1] == (f"r{(MAX_LINE_FIELDS - 1) % 40}", MAX_LINE_FIELDS - 1)
+    # empty fields do not count
+    exact = ",,".join(f"mw={index:#x}:00" for index in range(MAX_LINE_FIELDS))
+    registers, accesses, bad = parse_line(exact)
+    assert len(accesses) == MAX_LINE_FIELDS and bad == 0
+
+
+def test_a_huge_line_of_junk_costs_bounded_memory():
+    """One 8 MiB line of 'ab,': split at once it would build 2.8 million strings (over 150 MB)."""
+    line = "ab," * ((8 << 20) // 3)
+    tracemalloc.start()
+    try:
+        registers, accesses, bad = parse_line(line)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert registers == [] and accesses == [] and bad == MAX_LINE_FIELDS + 1  # every field read is bad, plus the rest
+    assert peak < 4 * len(line), peak

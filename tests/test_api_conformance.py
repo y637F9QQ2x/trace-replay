@@ -197,8 +197,9 @@ UI_NAMES = (
 
 def test_binaryninjaui_has_the_names_the_sidebar_uses():
     native = os.path.join(os.path.dirname(API), "binaryninjaui")
-    binaries = [os.path.join(native, name) for name in os.listdir(native) if name.startswith("binaryninjaui.")
-                and not name.endswith(".py")] if os.path.isdir(native) else []
+    # sorted: directory order is arbitrary on Linux; only the native module itself (not a .py/.pyi stub)
+    binaries = [os.path.join(native, name) for name in sorted(os.listdir(native)) if name.startswith("binaryninjaui.")
+                and name.endswith((".pyd", ".so", ".dylib"))] if os.path.isdir(native) else []
     if not binaries:
         pytest.skip("the native binaryninjaui module was not found")
     with open(binaries[0], "rb") as handle:

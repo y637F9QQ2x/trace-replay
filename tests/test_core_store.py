@@ -13,6 +13,7 @@ from trace_replay.core.errors import CacheError
 from trace_replay.core.store import (
     FORMAT_VERSION,
     MAX_BLOB_BYTES,
+    MAX_TOC_BYTES,
     U32,
     U64,
     U8,
@@ -123,6 +124,22 @@ def test_bad_tables_of_contents():
         _reader(_with_toc(zlib.compress(b"[1, 2]")))
     with pytest.raises(CacheError, match="outside"):
         _reader(_with_toc(b""))
+
+
+def test_a_deeply_nested_table_of_contents_is_a_cache_error():
+    """json.loads raises RecursionError on deep nesting; a crafted cache must not escape as that."""
+    with pytest.raises(CacheError, match="not valid JSON"):
+        _reader(_with_toc(zlib.compress(b"[" * 200000)))
+    with pytest.raises(CacheError, match="not valid JSON"):
+        _reader(_with_toc(zlib.compress(b'{"a":' * 100000)))
+
+
+def test_a_table_of_contents_over_one_mebibyte_is_refused_before_parsing():
+    assert MAX_TOC_BYTES == 1 << 20
+    with pytest.raises(CacheError, match="too large"):
+        _reader(_with_toc(zlib.compress(b"[]," * 400_000)))  # 1.2 MB that would build 400,000 lists
+    with pytest.raises(ValueError, match="too large"):
+        CacheWriter(io.BytesIO()).finish({"padding": "x" * MAX_TOC_BYTES})
 
 
 def test_references_are_checked():

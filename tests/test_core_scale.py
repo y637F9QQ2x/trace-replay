@@ -15,9 +15,8 @@ import tracemalloc
 import pytest
 
 import tracegen
-from trace_replay.core.indexer import IndexOptions, build_cache_file
-from trace_replay.core.loader import load_trace
-from trace_replay.core.tracedb import TraceDB
+from trace_replay.core.indexer import IndexOptions
+from trace_replay.files import build_cache_file, load_trace, open_cache
 
 PERF = bool(os.environ.get("TRACE_REPLAY_PERF"))
 
@@ -41,7 +40,7 @@ def test_indexing_memory_does_not_grow_with_the_trace(tmp_path):
     # four times the lines: a linear index would need about four times the memory
     assert peak_large < 2 * peak_small + (1 << 20), (peak_small, peak_large)
     assert peak_large < 32 << 20
-    with TraceDB.open(large + ".trcache") as db:
+    with open_cache(large + ".trcache") as db:
         assert db.step_count == 60_000 and db.segment_count == 59
         assert db.pc(59_999) == 0x140001000 + 4 * (59_999 % 4096)
 
@@ -81,7 +80,7 @@ def test_multi_million_line_trace(tmp_path):
     assert peak < 200 << 20
     assert rate > 20_000  # an algorithmic regression, not a slow runner, would fail this
     rng = random.Random(4)
-    with TraceDB.open(trace + ".trcache") as db:
+    with open_cache(trace + ".trcache") as db:
         started = time.perf_counter()
         for _ in range(200):
             step = rng.randrange(db.step_count)

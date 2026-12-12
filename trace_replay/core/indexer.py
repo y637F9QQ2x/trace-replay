@@ -1,5 +1,9 @@
 """Building a trace cache from Tenet trace text in one streaming pass.
 
+:func:`index_trace` reads a :class:`~.source.TraceSource` and writes the cache to a
+binary file object it is handed; :func:`trace_replay.files.build_cache_file` gives it a
+new file on disk.
+
 The text is read line by line and never held in memory as a whole.  Each line that
 holds at least one readable field is one *step*: the state reached after the previous
 instruction executed, with the program counter at the instruction about to execute.
@@ -12,13 +16,16 @@ data passes ``segment_bytes``).  Each finished segment is compressed and written
 once, together with a checkpoint of the full register state at its first step; only the
 small per-segment page index entries stay in memory.  At the end the page indexes are
 transposed into page-major order and written with the segment table and the table of
-contents.  Memory use is therefore bounded by one segment plus a few dozen bytes per
-(segment, page) pair, whatever the length of the trace.
+contents.  Memory use is therefore one segment plus a few dozen bytes per (segment,
+page) pair while reading, and about a hundred more per distinct page for the
+transposition at the end.  The work per line is bounded too: lines over the line limit
+are skipped, at most :data:`~.parser.MAX_LINE_FIELDS` fields of a line are read, and a
+trace touching more than :data:`MAX_INDEX_ENTRIES` (segment, page) pairs is refused
+with :class:`ParseError` rather than exhausting memory.
 """
 
 from __future__ import annotations
 
-import os
 from array import array
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Callable, Optional
@@ -26,15 +33,18 @@ from typing import Any, BinaryIO, Callable, Optional
 from .arch import PC_CANDIDATES, SP_CANDIDATES, ArchSpec, architecture_by_name, detect_architecture, generic_architecture
 from .errors import Cancelled, ParseError
 from .pageindex import PageIndex
-from .parser import ACCESS_KINDS, MAX_VALUE, READ, ParseLimits, parse_line
-from .segment import ACCESS_ITEM_BYTES, SegmentBuilder
-from .source import TraceSource, open_source
+from .parser import ACCESS_KINDS, MAX_LINE_FIELDS, MAX_VALUE, READ, ParseLimits, _fields, _parse_line, parse_line
+from .segment import ACCESS_ITEM_BYTES, MAX_SEGMENT_BLOB_BYTES, SegmentBuilder
+from .source import TraceSource
 from .store import U32, U64, CacheWriter
 
-__all__ = ("IndexOptions", "TraceStats", "build_cache_file", "index_trace")
+__all__ = ("IndexOptions", "TraceStats", "index_trace")
 
 PROGRESS_LINES = 1 << 14
-"""Progress is reported (and cancellation checked) every this many lines."""
+"""Progress is reported (and cancellation checked) every this many lines, or sooner (:data:`PROGRESS_BYTES`)."""
+PROGRESS_BYTES = 4 << 20
+"""Progress is also reported once this many characters were read since the last report, so a
+trace of long lines is checked for cancellation as often as one of short lines."""
 SPELLING_LIMIT = 4096
 """Register spellings remembered for the fast path (a hostile trace can invent any number)."""
 PENDING_FIELDS = 1 << 14
@@ -44,8 +54,13 @@ PENDING_BYTES = 8 << 20
 PENDING_NAMES = 4096
 """Distinct register names collected for detection (program counter and stack pointer names always count)."""
 _ALWAYS_COLLECTED = frozenset(PC_CANDIDATES + SP_CANDIDATES)
-MAX_SEGMENT_BYTES = 256 << 20
-"""The largest ``segment_bytes``: with one more (64 MiB) line a segment stays well under the cache's blob limit."""
+MAX_SEGMENT_BYTES = 64 << 20
+"""The largest ``segment_bytes``: with the access records of one more (64 MiB) line a segment
+stays under :data:`~.segment.MAX_SEGMENT_BLOB_BYTES`."""
+MAX_STORED_WARNINGS = 1000
+"""Warnings kept in the cache's table of contents (the counts stay exact)."""
+MAX_INDEX_ENTRIES = 1 << 24
+"""(segment, page) pairs of either page index the indexer keeps; a trace that needs more is refused."""
 
 
 @dataclass(frozen=True)
@@ -106,7 +121,7 @@ class TraceStats:
             "accesses": self.accesses,
             "access_bytes": self.access_bytes,
             "dropped_registers": self.dropped_registers,
-            "warnings": list(self.warnings),
+            "warnings": list(self.warnings[:MAX_STORED_WARNINGS]),
         }
 
     @classmethod
@@ -124,7 +139,7 @@ class TraceStats:
         warnings = value.get("warnings")
         if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
             return None
-        return cls(warnings=tuple(warnings[:1000]), **numbers)
+        return cls(warnings=tuple(warnings[:MAX_STORED_WARNINGS]), **numbers)
 
     @property
     def problems(self) -> int:
@@ -240,21 +255,34 @@ class _Builder:
         self.overlong += 1
         self._warn(f"line {self.lines}: longer than {self.limits.max_line_bytes} bytes, skipped")
 
+    def _too_many_fields(self) -> None:
+        self._warn(f"line {self.lines}: more than {MAX_LINE_FIELDS} fields, the rest skipped")
+
     def _tokenize(self, line: str) -> tuple:
         """:func:`parse_line` with register names already resolved to indices.
 
         Fields spelled the way the register table knows them take a fast path; anything
         else (other letter case, spaces, unknown names, damage) goes through
-        :func:`parse_line`, and a new spelling of a known register is remembered.
+        :func:`parse_line`, and a new spelling of a known register is remembered.  Like
+        :func:`parse_line`, a line is read up to :data:`~.parser.MAX_LINE_FIELDS` non-empty
+        fields and the rest counts as one bad field.
         """
         registers: list = []
         accesses: list = []
         bad = 0
+        fields = 0
         index_of = self.index_of
         kinds = self._kinds
         limit = self.limits.max_access_bytes
-        for token in line.split(","):
+        for token in _fields(line):
             key, separator, value = token.partition("=")
+            if not separator and not token.strip():
+                continue
+            fields += 1
+            if fields > MAX_LINE_FIELDS:
+                bad += 1
+                self._too_many_fields()
+                break
             if separator:
                 index = index_of.get(key)
                 if index is not None:
@@ -283,8 +311,6 @@ class _Builder:
                             continue
                     bad += 1
                     continue
-            elif not token.strip():
-                continue
             names, more, damaged = parse_line(token, limit)
             bad += damaged
             accesses.extend(more)
@@ -321,7 +347,9 @@ class _Builder:
             if self._account(registers, accesses, bad):
                 self._step(registers, accesses)
             return
-        registers, accesses, bad = parse_line(line, self.limits.max_access_bytes)
+        registers, accesses, bad, truncated = _parse_line(line, self.limits.max_access_bytes)
+        if truncated:
+            self._too_many_fields()
         if not self._account(registers, accesses, bad):
             return
         self.pending.append((registers, accesses))
@@ -399,7 +427,10 @@ class _Builder:
         segment = self.segment
         assert segment is not None and segment.count
         number = len(self.seg_first)
-        ref = self.writer.blob(segment.encode(len(self.names)))
+        raw = segment.encode(len(self.names))
+        if len(raw) > MAX_SEGMENT_BLOB_BYTES:  # the segment and line limits keep it well below
+            raise ParseError(f"segment {number} would take {len(raw):,} bytes, more than a cache segment may hold")
+        ref = self.writer.blob(raw)
         self.seg_first.append(segment.first)
         self.seg_steps.append(segment.count)
         self.seg_offset.append(ref.offset)
@@ -420,6 +451,9 @@ class _Builder:
             self.mem_seg.append(number)
             self.mem_read.append(read)
             self.mem_write.append(write)
+        if len(self.exec_page) > MAX_INDEX_ENTRIES or len(self.mem_page) > MAX_INDEX_ENTRIES:
+            raise ParseError(f"the trace touches more than {MAX_INDEX_ENTRIES:,} (segment, page) pairs; "
+                             "it is too large to index")
         self.segment = None
 
     def stats(self) -> TraceStats:
@@ -511,29 +545,37 @@ def index_trace(
     """Read the trace from ``source`` and write its cache to ``sink``; returns the table of contents.
 
     ``progress(bytes_read, total_bytes, steps)`` and ``cancelled()`` are called every
-    :data:`PROGRESS_LINES` lines; when ``cancelled()`` returns True, :class:`Cancelled`
-    is raised (the sink then holds an unfinished cache, which readers reject).
-    Raises :class:`ParseError` when the text holds no usable instruction.
+    :data:`PROGRESS_LINES` lines or :data:`PROGRESS_BYTES` characters, whichever comes
+    first (``cancelled()`` also while an overlong line is skipped); when ``cancelled()``
+    returns True, :class:`Cancelled` is raised (the sink then holds an unfinished cache,
+    which readers reject).  Raises :class:`ParseError` when the text holds no usable
+    instruction.
     """
     options = options or IndexOptions()
     source_info = {
         "name": source.name,
         "size": source.size,
         "fingerprint": source.fingerprint(),
+        "mtime_ns": source.mtime_ns,
         "compressed": source.compressed,
         "encoding": source.encoding,
     }
     builder = _Builder(CacheWriter(sink, options.level), options)
     feed = builder.feed
+    line_limit = options.limits.max_line_bytes
     countdown = PROGRESS_LINES
-    for text in source.lines(options.limits.max_line_bytes):
+    consumed = 0
+    for text in source.lines(line_limit, cancelled):
         if text is None:
             builder.overlong_line()
+            consumed += line_limit
         else:
             feed(text)
+            consumed += len(text)
         countdown -= 1
-        if not countdown:
+        if not countdown or consumed >= PROGRESS_BYTES:
             countdown = PROGRESS_LINES
+            consumed = 0
             if cancelled is not None and cancelled():
                 raise Cancelled("indexing the trace was cancelled")
             if progress is not None:
@@ -542,38 +584,3 @@ def index_trace(
     if progress is not None:
         progress(source.size, source.size, builder.steps)
     return toc
-
-
-def build_cache_file(
-    trace_path: str,
-    cache_path: str,
-    options: Optional[IndexOptions] = None,
-    progress: Optional[Callable[[int, int, int], None]] = None,
-    cancelled: Optional[Callable[[], bool]] = None,
-) -> dict:
-    """Index the trace at ``trace_path`` into the cache file ``cache_path``.
-
-    The cache is written to ``cache_path + ".partial"`` and renamed into place only when
-    complete, so an interrupted run never leaves a cache that looks valid; the partial
-    file is removed on failure or cancellation.
-    """
-    partial = cache_path + ".partial"
-    folder = os.path.dirname(cache_path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    try:
-        with open_source(trace_path) as source, open(partial, "w+b") as sink:
-            toc = index_trace(source, sink, options, progress, cancelled)
-        os.replace(partial, cache_path)
-    except BaseException:
-        _discard(partial)
-        raise
-    return toc
-
-
-def _discard(path: str) -> None:
-    """Remove the unfinished cache file this module created (ignoring a missing file)."""
-    try:
-        os.remove(path)
-    except OSError:
-        pass

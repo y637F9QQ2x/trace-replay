@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import os
 import runpy
 import sys
+import uuid
 
 import pytest
 
@@ -108,21 +110,36 @@ def test_commands_match_the_manifest_description():
             assert name.split("\\", 1)[1] in long, name
 
 
-def test_entry_point_registers_through_relative_imports(bn, monkeypatch):
-    """Binary Ninja imports the folder as a package under its own name."""
-    parent, folder = os.path.split(ROOT)
-    monkeypatch.syspath_prepend(parent)
-    for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
-        monkeypatch.delitem(sys.modules, name)
-    module = importlib.import_module(folder)
+def _random_package_name() -> str:
+    return f"installed_{uuid.uuid4().hex}"
+
+
+def _load_as(name: str):
+    """Import the plugin folder as the package ``name``, the way Binary Ninja imports it under a name it chooses."""
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "__init__.py"),
+                                                  submodule_search_locations=[ROOT])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _forget(name: str) -> None:
+    for loaded in [loaded for loaded in sys.modules if loaded == name or loaded.startswith(name + ".")]:
+        sys.modules.pop(loaded, None)
+
+
+def test_entry_point_registers_through_relative_imports(bn):
+    """Binary Ninja imports the folder as a package under a name of its own choosing."""
+    name = _random_package_name()
     try:
-        assert module.__name__ == folder
-        registered = sys.modules[f"{folder}.trace_replay.plugin"]
+        module = _load_as(name)
+        assert module.__name__ == name and module.__package__ == name
+        registered = sys.modules[f"{name}.trace_replay.plugin"]
         assert registered._REGISTERED is True
         assert len(bn.PluginCommand.registered) == 19
     finally:
-        for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
-            sys.modules.pop(name, None)
+        _forget(name)
 
 
 def test_entry_point_is_quiet_outside_a_package():
@@ -131,16 +148,12 @@ def test_entry_point_is_quiet_outside_a_package():
     assert "_r" not in namespace
 
 
-def test_entry_point_reraises_real_import_errors(bn, monkeypatch, tmp_path):
+def test_entry_point_reraises_real_import_errors(bn, monkeypatch):
     """Inside the package, an ImportError that is not about binaryninja reaches Binary Ninja's log."""
-    parent, folder = os.path.split(ROOT)
-    monkeypatch.syspath_prepend(parent)
-    for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, f"{folder}.trace_replay.plugin", None)
+    name = _random_package_name()
+    monkeypatch.setitem(sys.modules, f"{name}.trace_replay.plugin", None)
     try:
         with pytest.raises(ImportError):
-            importlib.import_module(folder)
+            _load_as(name)
     finally:
-        for name in [name for name in sys.modules if name == folder or name.startswith(folder + ".")]:
-            sys.modules.pop(name, None)
+        _forget(name)

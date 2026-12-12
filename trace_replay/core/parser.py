@@ -15,18 +15,23 @@ and the memory it touched.
 
 :func:`parse_line` never raises: a field it cannot read is counted and skipped, so one
 damaged field does not lose the rest of the line.  Empty fields (``a=1,,b=2``, which
-some tracers write when nothing changed) are ignored.
+some tracers write when nothing changed) are ignored.  A line is split into fields one
+at a time once it is longer than :data:`SPLIT_WINDOW`, and at most
+:data:`MAX_LINE_FIELDS` of its fields are read.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Iterable, Iterator
 
 __all__ = (
     "ACCESS_KINDS",
+    "MAX_LINE_FIELDS",
     "MAX_VALUE",
     "READ",
     "READ_WRITE",
+    "SPLIT_WINDOW",
     "WRITE",
     "ParseLimits",
     "kind_name",
@@ -40,8 +45,14 @@ ACCESS_KINDS = (("mr", READ), ("mw", WRITE), ("mrw", READ_WRITE))
 MAX_VALUE = (1 << 64) - 1
 """Register values and addresses are at most 64 bits wide."""
 MAX_NAME_LENGTH = 32
-MAX_LINE_BYTES = 256 << 20
+MAX_LINE_BYTES = 64 << 20
 """The largest line limit allowed: the access records of one line must fit in a cache segment."""
+SPLIT_WINDOW = 1 << 16
+"""Lines up to this many characters are split at once; a longer one is split a field at a
+time (one split over a 64 MiB line would hold the interpreter for seconds and build
+millions of strings at once)."""
+MAX_LINE_FIELDS = 1 << 16
+"""Non-empty fields read from one line; the rest of a longer line is skipped and counted as one bad field."""
 
 
 @dataclass(frozen=True)
@@ -85,21 +96,56 @@ def _memory_kind(key: str) -> int:
     return 0
 
 
+def _fields(line: str) -> Iterable[str]:
+    """The comma-separated fields of ``line``, exactly as ``line.split(",")`` gives them.
+
+    A line longer than :data:`SPLIT_WINDOW` is split one field at a time, each search
+    for a comma ending at the next one, so no single call runs over the whole line and
+    the fields of a line cut short are never built.
+    """
+    if len(line) <= SPLIT_WINDOW:
+        return line.split(",")
+    return _field_iterator(line)
+
+
+def _field_iterator(line: str) -> Iterator[str]:
+    position = 0
+    while True:
+        comma = line.find(",", position)
+        if comma < 0:
+            yield line[position:]
+            return
+        yield line[position:comma]
+        position = comma + 1
+
+
 def parse_line(text: str, max_access_bytes: int = 1 << 20) -> tuple:
     """``(registers, accesses, bad_fields)`` of one trace line.
 
     ``registers`` is a list of ``(lower-case name, value)``; ``accesses`` a list of
     ``(kind, address, data)`` with ``kind`` one of :data:`READ`, :data:`WRITE` and
-    :data:`READ_WRITE`; ``bad_fields`` counts the fields that could not be read.
+    :data:`READ_WRITE`; ``bad_fields`` counts the fields that could not be read.  After
+    :data:`MAX_LINE_FIELDS` non-empty fields the rest of the line is skipped and counted
+    as one more bad field.
     """
+    return _parse_line(text, max_access_bytes)[:3]
+
+
+def _parse_line(text: str, max_access_bytes: int) -> tuple:
+    """:func:`parse_line` plus whether the line was cut at :data:`MAX_LINE_FIELDS` fields."""
     registers: list = []
     accesses: list = []
     bad = 0
-    for field in text.split(","):
+    fields = 0
+    for field in _fields(text):
         key, separator, value = field.partition("=")
+        if not separator and not field.strip():
+            continue
+        fields += 1
+        if fields > MAX_LINE_FIELDS:
+            return registers, accesses, bad + 1, True
         if not separator:
-            if field.strip():
-                bad += 1
+            bad += 1
             continue
         key = key.strip().lower()
         kind = _memory_kind(key)
@@ -131,4 +177,4 @@ def parse_line(text: str, max_access_bytes: int = 1 << 20) -> tuple:
             bad += 1
             continue
         registers.append((key, number))
-    return registers, accesses, bad
+    return registers, accesses, bad, False

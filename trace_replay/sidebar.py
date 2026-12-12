@@ -43,6 +43,9 @@ HEX_WIDTH = 16
 KIND_CHOICES = (("Read or write", READ_WRITE), ("Write", WRITE), ("Read", READ))
 EMPTY_TEXT = "No trace loaded. Use Load... (or Plugins > Tenet Trace Explorer > Load Trace...)."
 INCOMPLETE_TEXT = "[memory: search limit reached, some ?? bytes may be known from further away]"
+MEMORY_VIEW_SEGMENTS = 64
+"""Segments the memory view searches back (and ahead) for each byte: it is redrawn on every
+step on the main thread, so it looks less far than a script's query (512)."""
 
 BACKGROUND = (40, 40, 44)
 UNMAPPED = (26, 26, 30)
@@ -73,6 +76,8 @@ class TimelineWidget(QWidget):
     def __init__(self, owner: "TraceSidebar") -> None:
         QWidget.__init__(self, owner)
         self.owner = owner
+        self._paint_failed = False
+        """Set once drawing failed for the current trace, so a damaged trace logs one error, not one per repaint."""
         self.setMinimumHeight(36)
         self.setMouseTracking(True)
         self.setToolTip("Click or drag to move through the trace; the wheel steps. Darker: code outside the "
@@ -83,6 +88,12 @@ class TimelineWidget(QWidget):
         painter = QPainter(self)
         try:
             self.paint(painter)
+        except Exception:
+            # A damaged cache segment fails every repaint: the background stays drawn and
+            # the error is logged once, instead of escaping into Qt on every frame.
+            if not self._paint_failed:
+                self._paint_failed = True
+                adapter.log_error(f"the timeline cannot be drawn:\n{traceback.format_exc()}")
         finally:
             painter.end()
 
@@ -117,29 +128,40 @@ class TimelineWidget(QWidget):
         session.seek(model.step_at(x / max(1, self.width() - 1)))
 
     def mousePressEvent(self, event: Any) -> None:  # noqa: N802
-        self._seek(event.position().x())
+        x = event.position().x()
+        self.owner._run(lambda: self._seek(x))
 
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802
         if event.buttons() & Qt.MouseButton.LeftButton:
-            self._seek(event.position().x())
+            x = event.position().x()
+            self.owner._run(lambda: self._seek(x))
 
     def wheelEvent(self, event: Any) -> None:  # noqa: N802
+        self.owner._run(lambda: self._wheel(event.angleDelta().y()))
+
+    def _wheel(self, delta: int) -> None:
         session = self.owner.session
         if session is None:
             return
-        if event.angleDelta().y() > 0:
+        if delta > 0:
             session.step_backward()
         else:
             session.step_forward()
 
 
 class TraceSidebar(ui.SidebarWidget):
-    """The sidebar of one window; it follows the view that is shown."""
+    """The sidebar of one window; it follows the view that is shown.
 
-    def __init__(self, name: str, frame: Any, data: Any, controller: Any, load: Callable[[Any], Any]) -> None:
+    ``search(bv, title, find, miss, report)`` runs the Run, Access and Over buttons'
+    searches in a background task (the plugin passes it); without it they run here.
+    """
+
+    def __init__(self, name: str, frame: Any, data: Any, controller: Any, load: Callable[[Any], Any],
+                 search: Optional[Callable[..., Any]] = None) -> None:
         ui.SidebarWidget.__init__(self, name)
         self.controller = controller
         self.load = load
+        self.search = search
         self.bv = data
         self.session: Any = None
         self.memory_address: Optional[int] = None
@@ -162,10 +184,10 @@ class TraceSidebar(ui.SidebarWidget):
         self.status.setWordWrap(True)
         self.load_button = self._button("Load...", "Load a Tenet trace for this binary", self._load)
         self.navigation = [
-            self._button("Over ◀", "Step backward over a return (to its call)", lambda: self.session.step_over_backward()),
+            self._button("Over ◀", "Step backward over a return (to its call)", lambda: self._step_over(False)),
             self._button("◀", "Step backward one instruction", lambda: self.session.step_backward()),
             self._button("▶", "Step forward one instruction", lambda: self.session.step_forward()),
-            self._button("▶ Over", "Step forward over a call", lambda: self.session.step_over_forward()),
+            self._button("▶ Over", "Step forward over a call", lambda: self._step_over(True)),
             self._button("◀ Run", "Previous run of the instruction at the cursor (or the current one)",
                          lambda: self._execution(False)),
             self._button("Run ▶", "Next run of the instruction at the cursor (or the current one)",
@@ -236,6 +258,7 @@ class TraceSidebar(ui.SidebarWidget):
             self.session = session
             self._names = ()
             self.memory_address = None
+            self.timeline._paint_failed = False
             if session is not None:
                 session.subscribe(self._changed)
                 self.memory_address = self._default_memory_address()
@@ -284,14 +307,37 @@ class TraceSidebar(ui.SidebarWidget):
     def _note(self, text: str) -> None:
         self.status.setText(text)
 
+    def _search(self, title: str, find: Callable[[Optional[Callable[[], bool]]], Optional[int]], miss: str = "") -> None:
+        """Run a navigation search: through the plugin's background task when there is one, here otherwise.
+
+        ``find(cancelled)`` returns the step to go to (None: not found, ``miss`` is shown).
+        """
+        if self.search is not None:
+            self.search(self.bv, title, find, miss, self._note)
+            return
+        found = find(None)
+        if found is None:
+            if miss:
+                self._note(miss)
+            return
+        self.session.seek(found)
+
+    def _step_over(self, forward: bool) -> None:
+        session = self.session
+        if session is None:
+            return
+        self._search("Step Over" if forward else "Step Over Backward",
+                     lambda cancelled: session.find_step_over(forward, cancelled))
+
     def _execution(self, forward: bool) -> None:
         session = self.session
         target = session.focus if session.focus is not None else session.view_pc()
         if target is None:
             self._note("The current instruction is outside the binary; click an instruction first.")
             return
-        if session.go_to_execution(target, forward) is None:
-            self._note(f"{format_address(target)} does not run {'after' if forward else 'before'} this step.")
+        self._search("Next Execution" if forward else "Previous Execution",
+                     lambda cancelled: session.find_execution(target, forward, cancelled),
+                     f"{format_address(target)} does not run {'after' if forward else 'before'} this step.")
 
     def _access(self, forward: bool) -> None:
         session = self.session
@@ -301,10 +347,10 @@ class TraceSidebar(ui.SidebarWidget):
             self._note("Click a byte in the memory view (or enter an address) first.")
             return
         address, length = session.watch
-        kind = KIND_CHOICES[max(0, self.kind.currentIndex())][1]
-        if session.go_to_access(address, forward, kind, length) is None:
-            label = KIND_CHOICES[max(0, self.kind.currentIndex())][0].lower()
-            self._note(f"No {label} of {format_address(address)} {'after' if forward else 'before'} this step.")
+        label, kind = KIND_CHOICES[max(0, self.kind.currentIndex())]
+        self._search("Next Access" if forward else "Previous Access",
+                     lambda cancelled: session.find_access(address, forward, kind, length, cancelled),
+                     f"No {label.lower()} of {format_address(address)} {'after' if forward else 'before'} this step.")
 
     def _step_entered(self) -> None:
         if self.session is not None:
@@ -392,7 +438,7 @@ class TraceSidebar(ui.SidebarWidget):
                 for column in range(HEX_WIDTH + 1):
                     self.memory.setItem(row, column, QTableWidgetItem(""))
             return
-        rows = session.memory_rows(self.memory_address, HEX_ROWS, HEX_WIDTH)
+        rows = session.memory_rows(self.memory_address, HEX_ROWS, HEX_WIDTH, budget=MEMORY_VIEW_SEGMENTS)
         if rows and not rows[0].complete:
             self.status.setText(self.status.text() + "  " + INCOMPLETE_TEXT)
         self.memory.setVerticalHeaderLabels([row.address_text for row in rows])
@@ -428,13 +474,14 @@ def _icon() -> Any:
 
 
 class TraceSidebarType(ui.SidebarWidgetType):
-    def __init__(self, controller: Any, load: Callable[[Any], Any]) -> None:
+    def __init__(self, controller: Any, load: Callable[[Any], Any], search: Optional[Callable[..., Any]] = None) -> None:
         ui.SidebarWidgetType.__init__(self, _icon(), TITLE)
         self.controller = controller
         self.load = load
+        self.search = search
 
     def createWidget(self, frame: Any, data: Any) -> Any:  # noqa: N802 (Binary Ninja callback)
-        return TraceSidebar(TITLE, frame, data, self.controller, self.load)
+        return TraceSidebar(TITLE, frame, data, self.controller, self.load, self.search)
 
     def defaultLocation(self) -> Any:  # noqa: N802
         return ui.SidebarWidgetLocation.RightContent
@@ -455,6 +502,7 @@ class FileCloseWatcher(ui.UIContextNotification):
             key = file.getMetadata().session_id
         except Exception:
             return
+        self.controller.mark_closed(key)  # a trace still loading for this file is dropped when it is done
         self.controller.detach_key(key)
 
 
@@ -462,10 +510,14 @@ _WATCHERS: list = []
 """Keeps the notification objects alive for as long as Binary Ninja runs."""
 
 
-def install(controller: Any, load: Callable[[Any], Any]) -> bool:
-    """Register the sidebar type with Binary Ninja; ``load(bv)`` asks for a trace and loads it."""
+def install(controller: Any, load: Callable[[Any], Any], search: Optional[Callable[..., Any]] = None) -> bool:
+    """Register the sidebar type with Binary Ninja; ``load(bv)`` asks for a trace and loads it.
+
+    ``search(bv, title, find, miss, report)`` runs the navigation buttons' searches in a
+    cancellable background task (see :class:`TraceSidebar`).
+    """
     try:
-        ui.Sidebar.addSidebarWidgetType(TraceSidebarType(controller, load))
+        ui.Sidebar.addSidebarWidgetType(TraceSidebarType(controller, load, search))
     except Exception:
         adapter.log_warn(f"could not add the Tenet Trace sidebar:\n{traceback.format_exc()}")
         return False

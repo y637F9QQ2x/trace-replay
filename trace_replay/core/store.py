@@ -44,7 +44,9 @@ TRAILER_MAGIC = b"TRRTOC01"
 FORMAT_VERSION = 1
 HEADER = struct.Struct("<8sII")
 TRAILER = struct.Struct("<8sQII")
-MAX_TOC_BYTES = 64 << 20
+MAX_TOC_BYTES = 1 << 20
+"""A written table of contents is a few kilobytes (the arrays are blobs, at most 64 register
+names and 1,000 warnings are kept): a larger one is refused before it is parsed."""
 MAX_BLOB_BYTES = 1 << 30
 U8 = "B"
 U32 = "I" if array("I").itemsize == 4 else "L"
@@ -174,7 +176,8 @@ class CacheReader:
             raise CacheError("the cache table of contents is too large or truncated")
         try:
             toc = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError, MemoryError) as exc:
+            # deeply nested JSON exhausts the recursion limit instead of failing as invalid
             raise CacheError(f"the cache table of contents is not valid JSON: {exc}") from None
         if not isinstance(toc, dict):
             raise CacheError("the cache table of contents is not an object")

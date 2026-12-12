@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -200,8 +201,44 @@ def test_reload_last_trace(bn, view, trace):
     assert "no trace to reload" in bn.message_boxes[-1]["text"]
     loaded(bn, view, trace)
     adapter.CONTROLLER.detach(view)
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
     plugin.reload_trace_command(view)
     assert adapter.CONTROLLER.session(view) is not None
+
+
+def _saved_path(view, path: str) -> None:
+    view.metadata[adapter.METADATA_KEY] = json.dumps(
+        {"format": 1, "traces": {"key": {"path": path, "slide": 0, "used": 1}}, "last": "key"})
+
+
+def test_reload_asks_before_opening_the_saved_path(bn, view, trace):
+    """The path comes from the database, which may come from someone else: it is shown and confirmed first."""
+    _saved_path(view, trace)
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    plugin.reload_trace_command(view)
+    box = bn.message_boxes[-1]
+    assert box["title"] == "Tenet Trace Explorer: Reload Last Trace" and trace in box["text"]
+    assert box["buttons"] == bn.MessageBoxButtonSet.YesNoButtonSet and box["icon"] == bn.MessageBoxIcon.QuestionIcon
+    assert not bn.BackgroundTaskThread.started and adapter.CONTROLLER.session(view) is None
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin.reload_trace_command(view)
+    assert [type(task) for task in bn.BackgroundTaskThread.started] == [plugin.LoadTask]
+    assert adapter.CONTROLLER.session(view) is not None
+    bn.set_ui_enabled(False)  # headless (a script): nothing to ask
+    adapter.CONTROLLER.detach(view)
+    plugin.reload_trace_command(view)
+    assert adapter.CONTROLLER.session(view) is not None and len(bn.BackgroundTaskThread.started) == 2
+
+
+@pytest.mark.parametrize("path", ["\\\\host\\share\\t.log", "//host/share/t.log", "\\\\?\\C:\\t.log",
+                                  "\\\\.\\pipe\\t", "/\\host\\share\\t.log"])
+def test_reload_refuses_network_and_device_paths(bn, view, path):
+    """Opening \\\\host\\share sends the user's credentials to that host on Windows: never from database metadata."""
+    _saved_path(view, path)
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin.reload_trace_command(view)
+    assert "network or device path" in bn.message_boxes[-1]["text"]
+    assert len(bn.message_boxes) == 1 and not bn.BackgroundTaskThread.started
 
 
 def test_commands_need_a_trace(bn, view):
@@ -281,6 +318,144 @@ def test_access_commands(bn, view, trace):
     bn.queue_answers("get_form_input", ["not an address!", 1, 0])
     plugin.prev_access_command(view, 0x401000)
     assert "not an address" in bn.message_boxes[-1]["text"]
+
+
+def test_searches_run_in_cancellable_background_tasks(bn, view, trace):
+    session = loaded(bn, view, trace)
+    started = len(bn.BackgroundTaskThread.started)
+    plugin.next_execution_command(view, 0x401018)
+    task = bn.BackgroundTaskThread.started[-1]
+    assert isinstance(task, plugin.SearchTask) and task.can_cancel and task.finished
+    assert session.step == 13 and not session.search_running
+    bn.queue_answers("get_form_input", ["0x19ff6c", 4, 1])
+    session.seek(0)
+    plugin.next_access_command(view, 0x401000)
+    task = bn.BackgroundTaskThread.started[-1]
+    assert isinstance(task, plugin.SearchTask) and task.can_cancel and session.step == 3
+    plugin.step_over_forward_command(view)
+    plugin.step_over_backward_command(view)
+    assert len(bn.BackgroundTaskThread.started) == started + 4
+    assert all(isinstance(task, plugin.SearchTask) and task.can_cancel
+               for task in bn.BackgroundTaskThread.started[started:])
+
+
+def test_a_cancelled_search_ends_silently(bn, view, trace, monkeypatch):
+    session = loaded(bn, view, trace)
+
+    def cancel_at_once(self):
+        self.cancel()
+        return True
+
+    monkeypatch.setattr(plugin.SearchTask, "_is_cancelled", cancel_at_once)
+    plugin.next_execution_command(view, 0x401018)
+    assert session.step == 0 and not session.search_running and not bn.message_boxes
+
+
+def test_a_search_result_that_arrives_after_the_trace_moved_is_dropped(bn, view, trace, monkeypatch):
+    session = loaded(bn, view, trace)
+    deferred = []
+    monkeypatch.setattr(plugin.bn, "execute_on_main_thread", deferred.append)
+    plugin.next_execution_command(view, 0x401018)
+    assert session.search_running and session.step == 0  # the result waits for the main thread
+    plugin.next_execution_command(view, 0x401018)  # one search per trace at a time
+    assert "still running" in bn.message_boxes[-1]["text"]
+    session.seek(2)
+    for call in deferred:
+        call()
+    assert session.step == 2 and not session.search_running
+    assert bn.logged("info", "the trace moved while the search ran")
+    deferred.clear()
+    plugin.next_execution_command(view, 0x401018)
+    for call in deferred:
+        call()
+    assert session.step == 13  # unmoved: the result is applied
+
+
+def test_a_miss_reported_by_a_background_search(bn, view, trace):
+    session = loaded(bn, view, trace)
+    session.seek(14)
+    plugin.next_execution_command(view, 0x401018)
+    assert "does not run after this step" in bn.message_boxes[-1]["text"]
+    assert bn.message_boxes[-1]["title"] == "Tenet Trace Explorer: Next Execution"
+    assert session.step == 14 and not session.search_running
+
+
+def test_the_sidebar_search_reports_misses_in_its_status_line(bn, view, trace):
+    session = loaded(bn, view, trace)
+    notes = []
+    task = plugin.search_for_sidebar(view, "Next Execution", lambda cancelled: None, "nothing here", notes.append)
+    assert task.can_cancel and notes == ["nothing here"] and not bn.message_boxes
+    plugin.search_for_sidebar(view, "Step Over", lambda cancelled: 7, "", notes.append)
+    assert session.step == 7
+    session.search_running = True
+    assert plugin.search_for_sidebar(view, "Step Over", lambda cancelled: 9, "", notes.append) is None
+    assert "still running" in notes[-1] and session.step == 7
+
+
+def test_access_command_watches_at_most_the_memory_window(bn, view, trace, monkeypatch):
+    session = loaded(bn, view, trace)
+    lengths = []
+    original = session.db.next_access
+
+    def spy(address, step, kinds=3, length=1, cancelled=None):
+        lengths.append(length)
+        return original(address, step, kinds, length, cancelled)
+
+    monkeypatch.setattr(session.db, "next_access", spy)
+    bn.queue_answers("get_form_input", ["0x19ff6c", 1 << 20, 0])
+    plugin.next_access_command(view, 0x401000)
+    assert session.watch == (0x19FF6C, 65536) and lengths == [65536]
+    assert bn.forms[-1]["fields"][1].prompt == "Bytes (1 to 65536):"
+
+
+def test_infer_base_runs_in_a_cancellable_task(bn, slid_view, trace):
+    bn.Settings().set_bool(plugin.SETTING_REBASE, False)
+    session = loaded(bn, slid_view, trace)
+    assert session.address_map.slide == 0
+    plugin.infer_base_command(slid_view)
+    task = bn.BackgroundTaskThread.started[-1]
+    assert isinstance(task, plugin.InferBaseTask) and task.can_cancel and task.finished
+    assert session.address_map.slide == 0x10000000 - 0x400000
+
+
+def test_infer_base_can_be_cancelled(bn, slid_view, trace, monkeypatch):
+    bn.Settings().set_bool(plugin.SETTING_REBASE, False)
+    session = loaded(bn, slid_view, trace)
+    monkeypatch.setattr(plugin.InferBaseTask, "_is_cancelled", lambda self: True)
+    plugin.infer_base_command(slid_view)
+    assert session.address_map.slide == 0 and not bn.message_boxes
+
+
+def test_a_trace_that_finishes_loading_after_its_file_was_closed_is_dropped(bn, view, trace, monkeypatch):
+    deferred = []
+    monkeypatch.setattr(plugin.bn, "execute_on_main_thread", deferred.append)
+    task = plugin.LoadTask(view, trace, None, plugin._index_options(), False)
+    task.start()
+    assert task.session is not None and len(deferred) == 1
+    adapter.CONTROLLER.mark_closed(adapter.view_key(view))  # what the sidebar's close watcher does
+    deferred[0]()
+    assert adapter.CONTROLLER.session(view) is None and task.session.db._owned is None  # the cache file is closed
+    assert not bn.logged("info", "loaded frame.trace")
+
+
+def test_a_failure_while_attaching_is_logged(bn, view, trace, monkeypatch):
+    def broken(bv, session):
+        raise RuntimeError("metadata locked")
+
+    monkeypatch.setattr(adapter, "remember_trace", broken)
+    task = plugin.LoadTask(view, trace, None, plugin._index_options(), False)
+    task.start()
+    assert bn.logged("error", "attaching the trace failed") and bn.logged("error", "metadata locked")
+    assert adapter.CONTROLLER.session(view) is task.session  # attached; only the saving failed
+
+    def refuse(bv, session):
+        raise RuntimeError("view gone")
+
+    monkeypatch.setattr(adapter.CONTROLLER, "attach", refuse)
+    second = plugin.LoadTask(view, trace, None, plugin._index_options(), False)
+    second.start()
+    assert second.session.db._owned is None  # never attached: closed
+    assert bn.logged("error", "view gone")
 
 
 def test_access_command_default_is_the_cursor_in_trace_terms(bn, view, trace):

@@ -337,18 +337,87 @@ def test_a_huge_address_or_a_failed_redraw_keeps_the_sidebar_subscribed(bn, widg
     assert widget.status.text().startswith("Step 10 of 20")
 
 
-def test_the_status_line_says_when_the_memory_search_stopped(widget, controller, view, sidebar):
+def test_the_status_line_says_when_the_memory_search_stopped(widget, controller, view, sidebar, monkeypatch):
+    """The memory view is redrawn on every step on the main thread: it searches 64 segments each way, not 512."""
     from helpers import open_text
 
-    text = "eax=0x0,eip=0x10\n" + "".join(f"eip={0x10 + i:#x},mw=0x1000:{i & 0xFF:02x}\n" for i in range(1, 600))
+    assert sidebar.MEMORY_VIEW_SEGMENTS == 64
+    text = "eax=0x0,eip=0x10\n" + "".join(f"eip={0x10 + i:#x},mw=0x1000:{i & 0xFF:02x}\n" for i in range(1, 104))
     session = TraceSession(open_text(text, segment_steps=1))
+    budgets = []
+    original = session.db.memory
+
+    def spy(step, address, length, infer=True, budget=512):
+        budgets.append(budget)
+        return original(step, address, length, infer, budget)
+
+    monkeypatch.setattr(session.db, "memory", spy)
     controller.attach(view, session)
     widget.address.setText("0x1000")
     widget.address.returnPressed.emit()
-    session.seek(300)
-    assert sidebar.INCOMPLETE_TEXT not in widget.status.text()
-    session.seek(599)  # 599 one-step segments back: past the search limit of 512
+    session.seek(40)  # 41 one-step segments back and 63 ahead: within the limit
+    assert sidebar.INCOMPLETE_TEXT not in widget.status.text() and cell_text(widget.memory, 0, 0) == "28"
+    session.seek(103)  # 103 one-step segments back: past the search limit of 64
     assert widget.status.text().endswith(sidebar.INCOMPLETE_TEXT) and cell_text(widget.memory, 0, 1) == "??"
+    assert budgets and set(budgets) == {64}
+    (row,) = session.memory_rows(0x1000, rows=1, width=16)  # a script's query keeps the default of 512
+    assert row.complete and budgets[-1] == 512
+
+
+def test_a_timeline_that_cannot_be_drawn_logs_once_and_shows_click_failures(bn, widget, controller, view):
+    from PySide6.QtCore import QPointF
+
+    from trace_replay.core.errors import CacheError
+
+    session = attach(controller, view)
+
+    def damaged(buckets):
+        raise CacheError("segment 3 is corrupt")
+
+    session.timeline = damaged
+    widget.timeline.paintEvent(None)
+    widget.timeline.paintEvent(None)
+    assert len(bn.logged("error", "the timeline cannot be drawn")) == 1
+
+    class Mouse:
+        def position(self):
+            return QPointF(5, 5)
+
+    widget.timeline.mousePressEvent(Mouse())
+    assert widget.status.text() == "Failed: segment 3 is corrupt" and session.step == 0
+    controller.detach(view)
+    attach(controller, view)  # another trace: a new failure would be logged again
+    assert widget.timeline._paint_failed is False
+
+
+def test_navigation_buttons_go_through_the_plugin_search(bn, sidebar, controller, view):
+    """With the plugin's search callback the buttons hand their searches to a background task."""
+    import binaryninjaui
+
+    calls = []
+
+    def search(bv, title, find, miss, report):
+        calls.append((bv, title, miss))
+        report("searching")
+
+    assert sidebar.install(controller, lambda bv: None, search)
+    widget = binaryninjaui.Sidebar.types[-1].createWidget(None, view)
+    session = attach(controller, view)
+    session.seek(6)
+    over_back, _, _, over, previous_run, next_run, _ = widget.navigation
+    over.click()
+    over_back.click()
+    widget.notifyOffsetChanged(0x401018)
+    next_run.click()
+    previous_run.click()
+    session.set_watch(0x19FF6C, 1)
+    widget.next_access.click()
+    widget.previous_access.click()
+    assert session.step == 6  # the trace moves only when the search callback says so
+    assert [title for _, title, _ in calls] == ["Step Over", "Step Over Backward", "Next Execution",
+                                                 "Previous Execution", "Next Access", "Previous Access"]
+    assert all(bv is view for bv, _, _ in calls) and widget.status.text() == "searching"
+    assert calls[2][2] == "0x401018 does not run after this step."
 
 
 def test_session_without_stack_pointer(widget, controller, view):
@@ -418,8 +487,10 @@ def test_closing_a_file_closes_its_trace(bn, widget, controller, view):
             raise RuntimeError("deleted")
 
     watcher.OnAfterCloseFile(None, Gone(), None)
+    assert not controller.is_closed(view)
     watcher.OnAfterCloseFile(None, binaryninjaui.FileContext(view.file), None)
     assert controller.session(view) is None and widget.session is None
+    assert controller.is_closed(view) and controller.is_closed(other)  # a trace still loading for them is dropped
 
 
 def test_close_watcher_failure_is_not_fatal(bn, sidebar, controller, monkeypatch):

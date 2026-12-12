@@ -9,16 +9,20 @@ lines held while the architecture is undecided were bounded only by their count.
 from __future__ import annotations
 
 import io
+import json
+import struct
 import tempfile
 import tracemalloc
 import zlib
+from array import array
 
 import pytest
 
-from helpers import cache_bytes, fixture_text, open_text, rewrite_toc
+from helpers import cache_bytes, fixture_text, open_text, read_toc, rewrite_toc
 from trace_replay.core import indexer, store
+from trace_replay.core import tracedb as tracedb_module
 from trace_replay.core.arch import generic_architecture
-from trace_replay.core.errors import CacheError
+from trace_replay.core.errors import CacheError, Cancelled, ParseError
 from trace_replay.core.indexer import (
     MAX_SEGMENT_BYTES,
     PENDING_BYTES,
@@ -28,9 +32,11 @@ from trace_replay.core.indexer import (
     IndexOptions,
     index_trace,
 )
+from trace_replay.core.parser import MAX_LINE_BYTES, MAX_LINE_FIELDS, ParseLimits, parse_line
 from trace_replay.core.source import TraceSource
-from trace_replay.core.store import CacheReader, CacheWriter
-from trace_replay.core.tracedb import TraceDB
+from trace_replay.core.store import CacheReader, CacheWriter, array_to_le
+from trace_replay.core.tracedb import MAX_SEGMENT_BLOB_BYTES, TraceDB
+from trace_replay.files import build_cache_file, open_cache
 
 
 def _builder(**options) -> "indexer._Builder":
@@ -186,6 +192,131 @@ def test_a_table_of_contents_cannot_claim_more_than_the_file_holds():
         TraceDB.from_file(io.BytesIO(rewrite_toc(raw, many_segments)))
     with pytest.raises(CacheError, match="larger than the file can account for"):
         TraceDB.from_file(io.BytesIO(rewrite_toc(raw, huge_index)))
+
+
+def test_the_writer_limits_keep_every_segment_under_the_reader_limit():
+    """The largest segment: segment_bytes of data, plus one line of minimal 'mr=0:00,' fields
+    (8 characters for a 17-byte record and one data byte), plus a little for the header."""
+    assert MAX_SEGMENT_BYTES + MAX_LINE_BYTES * 18 // 8 + 4096 <= MAX_SEGMENT_BLOB_BYTES
+
+
+def _with_seg_size(raw: bytes, number: int, size: int) -> bytes:
+    """The cache with segment ``number``'s recorded decoded size changed: a new seg_size table is
+    written where the table of contents was, followed by the changed table of contents."""
+    sizes = array(store.U32, TraceDB.from_file(io.BytesIO(raw))._seg_size)
+    sizes[number] = size
+    toc, offset = read_toc(raw)
+    table = array_to_le(sizes)
+    packed_table = zlib.compress(table)
+    toc["arrays"]["seg_size"] = [offset, len(packed_table), len(table)]
+    data = raw[:offset] + packed_table
+    packed_toc = zlib.compress(json.dumps(toc).encode("utf-8"))
+    return data + packed_toc + struct.pack("<8sQII", b"TRRTOC01", len(data), len(packed_toc), zlib.crc32(packed_toc))
+
+
+def test_oversized_cache_segments_are_refused_before_anything_is_inflated(monkeypatch):
+    raw = cache_bytes(fixture_text("x86_frame.trace"), segment_steps=5)
+    assert TraceDB.from_file(io.BytesIO(_with_seg_size(raw, 2, TraceDB.from_file(io.BytesIO(raw))._seg_size[2])))
+    decoded = []
+    monkeypatch.setattr(tracedb_module, "decode_segment", lambda *args: decoded.append(args))
+
+    def fewer_steps(toc: dict) -> None:
+        toc["segment_steps"] = 4  # the segments hold 5 steps
+
+    with pytest.raises(CacheError, match="segment table is inconsistent"):
+        TraceDB.from_file(io.BytesIO(rewrite_toc(raw, fewer_steps)))
+    for bad in (0, 1 << 21, "5", None):
+        with pytest.raises(CacheError):
+            TraceDB.from_file(io.BytesIO(rewrite_toc(raw, lambda toc: toc.update(segment_steps=bad))))
+    with pytest.raises(CacheError, match="segment table is inconsistent"):
+        TraceDB.from_file(io.BytesIO(_with_seg_size(raw, 2, MAX_SEGMENT_BLOB_BYTES + 1)))
+    assert decoded == []
+
+
+def test_a_segment_over_the_blob_limit_is_never_written(monkeypatch):
+    monkeypatch.setattr(indexer, "MAX_SEGMENT_BLOB_BYTES", 200)
+    with pytest.raises(ParseError, match="more than a cache segment may hold"):
+        open_text("eax=0x0,eip=0x10\n" + "".join(f"eip={0x10 + i:#x},mw=0x1000:{'00' * 32}\n" for i in range(1, 20)))
+
+
+def test_a_trace_with_too_many_index_entries_is_refused(tmp_path, monkeypatch):
+    """Each (segment, page) pair costs memory until the end: past the limit the trace is refused with ParseError."""
+    monkeypatch.setattr(indexer, "MAX_INDEX_ENTRIES", 50)
+    trace = tmp_path / "pages.trace"
+    trace.write_bytes(("eax=0x0,eip=0x10\n" + "".join(
+        f"eip={0x10 + i:#x},mw={0x1000 * i:#x}:00\n" for i in range(1, 101))).encode("ascii"))
+    cache = tmp_path / "pages.trcache"
+    with pytest.raises(ParseError, match="more than 50 \\(segment, page\\) pairs"):
+        build_cache_file(str(trace), str(cache))
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["pages.trace"]  # no cache, no partial file
+    monkeypatch.setattr(indexer, "MAX_INDEX_ENTRIES", 100)
+    build_cache_file(str(trace), str(cache))  # exactly at the limit
+    with open_cache(str(cache)) as db:
+        assert db.step_count == 101
+
+
+# -- long lines -------------------------------------------------------------------------------
+
+
+def test_one_huge_line_is_read_up_to_the_field_limit():
+    """A whole-line split of 8 MiB of 'ab,' built 2.8 million strings and held the interpreter for seconds."""
+    builder = _builder(architecture="x86_64")
+    line = "rip=0x10," + "ab," * ((8 << 20) // 3)
+    tracemalloc.start()
+    try:
+        registers, accesses, bad = builder._tokenize(line)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # the program counter and 65,535 junk fields are read; the rest of the line counts as one bad field
+    assert len(registers) == 1 and accesses == [] and bad == MAX_LINE_FIELDS
+    assert peak < 4 * len(line), peak
+    assert any(f"more than {MAX_LINE_FIELDS} fields" in warning for warning in builder.warnings)
+    reference = parse_line(line)
+    assert (len(reference[0]), reference[1], reference[2]) == (1, [], bad)
+    undecided = _builder()
+    undecided.feed(line)
+    assert any(f"more than {MAX_LINE_FIELDS} fields" in warning for warning in undecided.warnings)
+
+
+def test_cancellation_is_polled_between_long_lines(monkeypatch):
+    long_line = "rip=0x10," + "ab," * ((8 << 20) // 3)
+    data = ("rax=0x1,rip=0x10\n" + (long_line + "\n") * 3).encode("ascii")
+    polls = []
+
+    def never() -> bool:
+        polls.append(1)
+        return False
+
+    index_trace(TraceSource(io.BytesIO(data), "long.trace"), io.BytesIO(), IndexOptions(), None, never)
+    # once per PROGRESS_BYTES (4 MiB) at most a line later: here after each 8 MiB line, not once per 16,384 lines
+    assert len(polls) >= len(data) // (8 << 20) == 3
+    fed = []
+    original = indexer._Builder.feed
+
+    def counting(self, text):
+        fed.append(len(text))
+        return original(self, text)
+
+    monkeypatch.setattr(indexer._Builder, "feed", counting)
+    with pytest.raises(Cancelled):
+        index_trace(TraceSource(io.BytesIO(data), "long.trace"), io.BytesIO(), IndexOptions(), None, lambda: True)
+    assert len(fed) == 2  # the short line and the first long one: cancelled long before the end
+
+
+def test_skipping_a_line_without_an_end_can_be_cancelled():
+    """20 MiB without a line break, 1 MiB allowed: the skip loop itself polls cancelled()."""
+    source = TraceSource(io.BytesIO(b"x" * (20 << 20)), "endless.trace")
+    calls = []
+
+    def cancelled() -> bool:
+        calls.append(1)
+        return True
+
+    options = IndexOptions(limits=ParseLimits(max_line_bytes=1 << 20))
+    with pytest.raises(Cancelled):
+        index_trace(source, io.BytesIO(), options, None, cancelled)
+    assert calls == [1] and source.position() < 2 << 20
 
 
 def test_a_corrupt_segment_inside_a_valid_cache_is_a_cache_error():

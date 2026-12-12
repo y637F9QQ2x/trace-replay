@@ -1,71 +1,33 @@
-"""Opening a trace: reuse a valid cache, or index the text into a new one.
+"""Deciding whether an existing trace cache still fits its trace.
 
-:func:`load_trace` is what the plugin and scripts call.  With a cache path, a cache that
-matches the trace file (same fingerprint and architecture choice) is opened at once;
-otherwise the trace is indexed into that path first.  Without a cache path the index
-goes to an anonymous temporary file that disappears when the trace is closed.
+The core never opens files by name: :func:`trace_replay.files.load_trace` opens the
+trace and its cache, and asks :func:`cache_matches_source` whether the cache can be
+reused or the trace must be indexed again.
 """
 
 from __future__ import annotations
 
-import os
-import tempfile
-from typing import Callable, Optional
+from typing import Optional
 
-from .errors import CacheError
-from .indexer import IndexOptions, build_cache_file, index_trace
-from .source import open_source
+from .indexer import IndexOptions
+from .source import TraceSource
 from .tracedb import TraceDB
 
-__all__ = ("CACHE_SUFFIX", "cache_matches", "load_trace")
+__all__ = ("CACHE_SUFFIX", "cache_matches_source")
 
 CACHE_SUFFIX = ".trcache"
 """The file name suffix of a cache kept next to its trace."""
 
 
-def cache_matches(db: TraceDB, trace_path: str, options: Optional[IndexOptions] = None) -> bool:
-    """Whether ``db`` was built from the file at ``trace_path`` with the same architecture choice."""
+def cache_matches_source(db: TraceDB, source: TraceSource, options: Optional[IndexOptions] = None) -> bool:
+    """Whether ``db`` was built from ``source`` with the same architecture choice.
+
+    The trace must have the same fingerprint (size and sampled content) and the same
+    modification time: an edited or re-recorded trace of the same size is indexed again.
+    A cache that does not record the time (as 1.0.0 wrote them) does not match a file
+    on disk, so it is rebuilt once.
+    """
     options = options or IndexOptions()
     if db.forced_architecture != options.architecture:
         return False
-    try:
-        with open_source(trace_path) as source:
-            return source.fingerprint() == db.source_fingerprint
-    except (OSError, ValueError):
-        return False
-
-
-def load_trace(
-    trace_path: str,
-    cache_path: Optional[str] = None,
-    options: Optional[IndexOptions] = None,
-    progress: Optional[Callable[[int, int, int], None]] = None,
-    cancelled: Optional[Callable[[], bool]] = None,
-) -> tuple:
-    """``(TraceDB, reused)`` for the trace at ``trace_path``.
-
-    ``reused`` is True when an existing cache was opened without reading the trace.
-    Raises :class:`~.errors.ParseError` when the trace holds nothing usable,
-    :class:`~.errors.Cancelled` when ``cancelled()`` turns True, and :class:`OSError`
-    when a file cannot be read or written.
-    """
-    if cache_path is not None:
-        if os.path.isfile(cache_path):
-            try:
-                db = TraceDB.open(cache_path)
-            except CacheError:
-                db = None
-            if db is not None:
-                if cache_matches(db, trace_path, options):
-                    return db, True
-                db.close()
-        build_cache_file(trace_path, cache_path, options, progress, cancelled)
-        return TraceDB.open(cache_path), False
-    handle = tempfile.TemporaryFile()
-    try:
-        with open_source(trace_path) as source:
-            index_trace(source, handle, options, progress, cancelled)
-        return TraceDB.from_file(handle, owns=True), False
-    except BaseException:
-        handle.close()
-        raise
+    return source.fingerprint() == db.source_fingerprint and source.mtime_ns == db.source_mtime

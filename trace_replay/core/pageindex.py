@@ -39,20 +39,27 @@ class PageIndex:
 
     @classmethod
     def build(cls, page_column: array, seg_column: array, mask_columns: Sequence[array]) -> "PageIndex":
-        """Transpose segment-major entries (ascending segment order) into a page-major index."""
+        """Transpose segment-major entries (ascending segment order) into a page-major index.
+
+        Each entry's page slot is found by a binary search of the sorted pages and kept in
+        a compact array for the second pass, instead of a page -> slot dictionary (about a
+        hundred bytes less per distinct page).
+        """
         count = len(page_column)
         pages = array(U64, sorted(set(page_column)))
-        position = {page: index for index, page in enumerate(pages)}
         starts = array(U64, bytes(8 * (len(pages) + 1)))
-        for page in page_column:
-            starts[position[page] + 1] += 1
+        slots = array(U64, bytes(8 * count))
+        for entry in range(count):
+            slot = bisect.bisect_left(pages, page_column[entry])
+            slots[entry] = slot
+            starts[slot + 1] += 1
         for index in range(len(pages)):
             starts[index + 1] += starts[index]
         cursor = array(U64, starts[:-1]) if len(pages) else array(U64)
         segs = array(U32, bytes(4 * count))
         masks = [array(U64, bytes(8 * count)) for _ in mask_columns]
         for entry in range(count):
-            slot = position[page_column[entry]]
+            slot = slots[entry]
             target = cursor[slot]
             cursor[slot] = target + 1
             segs[target] = seg_column[entry]
@@ -73,9 +80,18 @@ class PageIndex:
         for index in range(len(pages)):
             if starts[index + 1] < starts[index]:
                 raise CacheError("the page index offsets are not ascending")
-        for seg in self.segs:
-            if seg >= segment_count:
-                raise CacheError("the page index names a segment that does not exist")
+        # Lookups bisect within a page's entries and searches stop early on segment order:
+        # the segments of each page must be strictly ascending (one entry per segment).
+        segs = self.segs
+        for index in range(len(pages)):
+            previous = -1
+            for position in range(starts[index], starts[index + 1]):
+                seg = segs[position]
+                if seg >= segment_count:
+                    raise CacheError("the page index names a segment that does not exist")
+                if seg <= previous:
+                    raise CacheError("the page index segments are not ascending")
+                previous = seg
 
     @property
     def entry_count(self) -> int:

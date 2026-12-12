@@ -226,6 +226,107 @@ def test_damaged_state_is_ignored(view, session):
     assert adapter.restore_into(view, session) and session.address_map.slide == 0 and len(session.bookmarks) == 0
 
 
+def test_deeply_nested_state_is_ignored_not_raised(bn, view, session):
+    """json.loads raises RecursionError on deep nesting: crafted metadata must not block every load."""
+    view.metadata[adapter.METADATA_KEY] = "[" * 200000
+    assert adapter.load_state(view) == {"format": 1, "traces": {}, "last": None}
+    assert adapter.last_trace_path(view) is None
+    assert not adapter.restore_into(view, session)
+    adapter.remember_trace(view, session)  # the unreadable state is replaced
+    assert adapter.remembered(view, session.db.source_fingerprint)["path"] == "/t/frame.trace"
+    view.metadata[adapter.METADATA_KEY] = '{"format": 1, "traces": ' + "{" * 100000
+    assert adapter.load_state(view)["traces"] == {}
+
+
+def test_crafted_state_never_raises():
+    """Seeded structural damage to the saved state, through load_state, restore_into and Bookmarks.from_json."""
+    import random
+
+    from trace_replay.core.bookmarks import MAX_BOOKMARKS
+
+    rng = random.Random(3001)
+    db = open_fixture("x86_frame.trace")
+
+    def junk(depth: int = 0):
+        choice = rng.randrange(9 if depth < 3 else 6)
+        if choice == 0:
+            return rng.choice((None, True, False, 0, -1, 1 << 70, 2.5, float("nan")))
+        if choice == 1:
+            return rng.randrange(-(1 << 65), 1 << 65)
+        if choice == 2:
+            return "x" * rng.choice((0, 5, 600, 5000))
+        if choice == 3:
+            return rng.randrange(-3, 25)
+        if choice == 4:
+            return ""
+        if choice == 5:
+            return "é\x00"
+        if choice == 6:
+            return [junk(depth + 1) for _ in range(rng.randrange(4))]
+        if choice == 7:
+            return {str(junk(depth + 1)): junk(depth + 1) for _ in range(rng.randrange(4))}
+        return [[rng.randrange(-5, 30), junk(depth + 1)] for _ in range(rng.randrange(20))]
+
+    for _ in range(2000):
+        bookmarks = rng.choice((
+            {"format": 1, "bookmarks": junk()},
+            {"format": 1, "bookmarks": [[rng.randrange(-5, 1 << 40), rng.choice(("n", "x" * 900, 5))]
+                                        for _ in range(rng.randrange(30))]},
+            junk(),
+        ))
+        entry = rng.choice(({"path": junk(), "slide": junk(), "bookmarks": bookmarks, "used": junk()}, junk()))
+        state = rng.choice((
+            {"format": 1, "traces": {db.source_fingerprint: entry, "other": junk()}, "last": junk()},
+            {"format": junk(), "traces": junk(), "last": junk()},
+            junk(),
+        ))
+        text = json.dumps(state)
+        if rng.random() < 0.3:
+            cut = rng.randrange(len(text) + 1)
+            text = text[:cut] + rng.choice(("", "[", "{", "]", "\x00", "[" * 5000)) + text[cut:]
+        bv = type("View", (), {})()
+        bv.metadata = {adapter.METADATA_KEY: text}
+        bv.query_metadata = bv.metadata.__getitem__
+        bv.store_metadata = bv.metadata.__setitem__
+        session = TraceSession(db)
+        adapter.load_state(bv)
+        adapter.last_trace_path(bv)
+        adapter.restore_into(bv, session)
+        assert len(session.bookmarks) <= MAX_BOOKMARKS
+        assert all(0 <= mark.step < db.step_count for mark in session.bookmarks)
+
+
+def test_state_from_a_newer_release_is_left_unchanged(bn, view, session):
+    newer = json.dumps({"format": 2, "traces": {"abc": {"path": "/x", "markers": [1, 2]}}, "last": "abc"})
+    view.metadata[adapter.METADATA_KEY] = newer
+    assert adapter.load_state(view)["traces"] == {}
+    adapter.remember_trace(view, session)
+    assert view.metadata[adapter.METADATA_KEY] == newer
+    assert bn.logged("warn", "saved by a newer Tenet Trace Explorer; it is left unchanged")
+    session.toggle_bookmark("x")  # nothing attached: just the session
+    adapter.remember_trace(view, session)
+    assert view.metadata[adapter.METADATA_KEY] == newer
+    view.metadata[adapter.METADATA_KEY] = "not json"  # unreadable state is still replaced
+    adapter.remember_trace(view, session)
+    assert adapter.remembered(view, session.db.source_fingerprint) is not None
+
+
+def test_pruning_crafted_state_is_linear(view, session):
+    """Removing the least recently used entries one min() scan at a time took hours for 100,000 entries."""
+    import time
+
+    traces = {f"trace{index:06d}": {"path": f"/t/{index}", "used": index % 997} for index in range(50_000)}
+    view.metadata[adapter.METADATA_KEY] = json.dumps({"format": 1, "traces": traces, "last": None})
+    started = time.monotonic()
+    adapter.remember_trace(view, session)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    kept = adapter.load_state(view)["traces"]
+    assert len(kept) == adapter.MAX_REMEMBERED_TRACES and session.db.source_fingerprint in kept
+    assert kept[session.db.source_fingerprint]["used"] == 997
+    highest = sorted((entry["used"] for name, entry in traces.items()), reverse=True)[:adapter.MAX_REMEMBERED_TRACES - 1]
+    assert sorted((entry["used"] for name, entry in kept.items() if name in traces), reverse=True) == highest
+
+
 def test_remembered_traces_are_capped(view, session, monkeypatch):
     monkeypatch.setattr(adapter, "MAX_REMEMBERED_TRACES", 2)
     state = {"format": 1, "traces": {"zz-old": {"path": "/1", "used": 1}, "aa-newer": {"path": "/2", "used": 2},

@@ -1,15 +1,17 @@
-"""Reading trace files: plain, gzip, BOMs, UTF-16, long lines, damage and fingerprints."""
+"""Reading trace text from file objects: plain, gzip, BOMs, UTF-16, long lines, damage and fingerprints.
+
+Opening trace files by name is ``trace_replay.files`` (``tests/test_files.py``).
+"""
 
 from __future__ import annotations
 
 import gzip
 import io
-import os
 
 import pytest
 
 from trace_replay.core.errors import ParseError
-from trace_replay.core.source import SAMPLE_BYTES, TraceSource, basename, fingerprint, open_source
+from trace_replay.core.source import SAMPLE_BYTES, TraceSource, basename, fingerprint
 
 TEXT = "eax=0x1,eip=0x10\neip=0x11,mr=0x20:00\n\neip=0x12"
 
@@ -132,33 +134,9 @@ def test_fingerprint_tracks_size_and_content_not_position():
     assert SAMPLE_BYTES == 65536
 
 
-def test_source_fingerprint_matches_the_function(tmp_path):
-    path = tmp_path / "trace.txt"
-    path.write_bytes(TEXT.encode())
-    with open_source(str(path)) as source:
-        assert source.name == "trace.txt"
-        assert source.fingerprint() == fingerprint(io.BytesIO(TEXT.encode()))
-
-
-def test_open_source_missing_file(tmp_path):
-    with pytest.raises(OSError):
-        open_source(str(tmp_path / "missing.trace"))
-
-
-def test_open_source_refuses_what_is_not_a_regular_file(tmp_path):
-    """A device or a pipe can stream without end (``/dev/zero``); ``os.devnull`` is a device on every OS."""
-    with pytest.raises(ParseError, match="not a regular file"):
-        open_source(os.devnull)
-    with pytest.raises(OSError):  # a directory cannot be opened as a file at all
-        open_source(str(tmp_path))
-
-
-def test_open_source_closes_the_file_on_failure(tmp_path, monkeypatch):
-    path = tmp_path / "t.gz"
-    path.write_bytes(b"\x1f\x8b\x08\x00garbage")
-    with pytest.raises(ParseError):
-        open_source(str(path))
-    os.remove(path)  # Windows would refuse while a handle is open
+def test_in_memory_sources_have_no_modification_time():
+    assert TraceSource(io.BytesIO(TEXT.encode()), "t").mtime_ns is None
+    assert TraceSource(io.BytesIO(TEXT.encode()), "t", mtime_ns=7).mtime_ns == 7
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 """Queries over an indexed trace: the state at any step, memory, executions and accesses.
 
-A :class:`TraceDB` reads a cache file written by :mod:`.indexer`.  Only the table of
+A :class:`TraceDB` reads a cache written by :mod:`.indexer` from an open file object
+(:func:`trace_replay.files.open_cache` opens one by name).  Only the table of
 contents, the segment table, the register checkpoints and the two page indexes are
 loaded; segments are decoded on demand and kept in a small cache bounded in bytes.
 
@@ -15,7 +16,9 @@ None and never raise for an address the trace does not touch.
   most :data:`~.segment.SNAPSHOT_INTERVAL` - 1 register deltas.
 * Previous/next access and execution queries search the sorted page index for the
   segments whose 64-byte lines overlap the address, then check the accesses (or
-  program counters) of those segments exactly.
+  program counters) of those segments exactly.  A search that finds nothing decodes
+  every segment touching that line, so these queries take a ``cancelled()`` callback,
+  polled before each segment is decoded.
 """
 
 from __future__ import annotations
@@ -24,18 +27,18 @@ import bisect
 import threading
 from array import array
 from collections import OrderedDict
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Callable, Optional
 
 from .arch import ArchSpec, architecture_by_name
-from .errors import CacheError
+from .errors import CacheError, Cancelled
 from .indexer import TraceStats
 from .model import INFERRED, KNOWN, Access, Density, MemorySnapshot, RegisterState
 from .pageindex import PageIndex
 from .parser import MAX_VALUE, READ, READ_WRITE, WRITE
-from .segment import LINE_SHIFT, PAGE_SHIFT, SegmentData, decode_segment, page_line_masks
+from .segment import LINE_SHIFT, MAX_SEGMENT_BLOB_BYTES, PAGE_SHIFT, SegmentData, decode_segment, page_line_masks
 from .store import U32, U64, BlobRef, CacheReader
 
-__all__ = ("DEFAULT_CACHE_BYTES", "MAX_MEMORY_WINDOW", "TraceDB")
+__all__ = ("DEFAULT_CACHE_BYTES", "MAX_MEMORY_WINDOW", "MAX_SEGMENT_BLOB_BYTES", "TraceDB")
 
 DEFAULT_CACHE_BYTES = 64 << 20
 """Decoded segments kept in memory (approximate bytes)."""
@@ -66,6 +69,12 @@ def _checked_int(value: Any, what: str, low: int = 0, high: int = MAX_VALUE) -> 
     if type(value) is not int or not low <= value <= high:
         raise CacheError(f"the cache {what} is invalid")
     return value
+
+
+def _poll(cancelled: Optional[Callable[[], bool]]) -> None:
+    """Raise :class:`Cancelled` when ``cancelled()`` says so (checked before each segment a search decodes)."""
+    if cancelled is not None and cancelled():
+        raise Cancelled("the search was cancelled")
 
 
 def _architecture(value: Any, registers: list) -> ArchSpec:
@@ -99,6 +108,10 @@ class TraceDB:
         self._owned = owned
         self._lock = threading.RLock()
         self._cache: OrderedDict = OrderedDict()
+        self._cache_sizes: dict = {}
+        """The bytes each cached segment was last counted at (its lookup tables grow after decoding)."""
+        self._recent: Optional[int] = None
+        """The segment :meth:`_segment` returned last."""
         self._cache_bytes = 0
         self._cache_limit = max(1, cache_bytes)
         self._touched: OrderedDict = OrderedDict()
@@ -115,6 +128,7 @@ class TraceDB:
         self.step_count = _checked_int(toc.get("steps"), "step count", 1)
         self.pc_known_from = _checked_int(toc.get("pc_known_from"), "first program counter", 0, self.step_count - 1)
         self.segment_count = _checked_int(toc.get("segments"), "segment count", 1, self.step_count)
+        segment_steps = _checked_int(toc.get("segment_steps"), "segment size", 1, 1 << 20)
         stats = TraceStats.from_json(toc.get("stats"))
         if stats is None:
             raise CacheError("the cache statistics are invalid")
@@ -124,6 +138,9 @@ class TraceDB:
             raise CacheError("the cache source description is invalid")
         self.source_name = str(source.get("name", ""))
         self.source_fingerprint = source["fingerprint"]
+        mtime = source.get("mtime_ns")
+        self.source_mtime: Optional[int] = mtime if type(mtime) is int else None
+        """The modification time (ns) of the trace file the cache was built from (None: not recorded)."""
         options = toc.get("options")
         self.forced_architecture = options.get("architecture") if isinstance(options, dict) else None
         index = toc.get("index")
@@ -152,7 +169,10 @@ class TraceDB:
         self._checkpoint_known = load("checkpoint_known", U64, segments)
         expected = 0
         for number in range(segments):
-            if self._seg_first[number] != expected or self._seg_steps[number] < 1:
+            # A segment holds at most the step count the writer closes segments at, and its
+            # blob is never inflated past MAX_SEGMENT_BLOB_BYTES: both checked before any decoding.
+            if (self._seg_first[number] != expected or self._seg_steps[number] < 1
+                    or self._seg_steps[number] > segment_steps or self._seg_size[number] > MAX_SEGMENT_BLOB_BYTES):
                 raise CacheError("the cache segment table is inconsistent")
             expected += self._seg_steps[number]
             reader.ref([self._seg_offset[number], self._seg_length[number], self._seg_size[number]], f"segment {number}")
@@ -182,23 +202,18 @@ class TraceDB:
     # -- opening ------------------------------------------------------------------
 
     @classmethod
-    def open(cls, path: str, cache_bytes: int = DEFAULT_CACHE_BYTES) -> "TraceDB":
-        """Open the cache file at ``path`` (:class:`CacheError` when it is not a valid cache)."""
-        handle = open(path, "rb")
-        try:
-            return cls(CacheReader(handle), handle, cache_bytes)
-        except BaseException:
-            handle.close()
-            raise
-
-    @classmethod
     def from_file(cls, handle: BinaryIO, owns: bool = False, cache_bytes: int = DEFAULT_CACHE_BYTES) -> "TraceDB":
-        """Read a cache from an open, seekable binary file (closed by :meth:`close` with ``owns``)."""
+        """Read a cache from an open, seekable binary file (closed by :meth:`close` with ``owns``).
+
+        :func:`trace_replay.files.open_cache` opens a cache file by name.
+        """
         return cls(CacheReader(handle), handle if owns else None, cache_bytes)
 
     def close(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._cache_sizes.clear()
+            self._recent = None
             self._cache_bytes = 0
             self._touched.clear()
             if self._owned is not None:
@@ -223,20 +238,36 @@ class TraceDB:
 
     def _segment(self, number: int) -> SegmentData:
         with self._lock:
-            cached = self._cache.get(number)
-            if cached is not None:
+            data = self._cache.get(number)
+            if data is not None:
                 self._cache.move_to_end(number)
-                return cached
-            ref = BlobRef(self._seg_offset[number], self._seg_length[number], self._seg_size[number])
-            raw = self._reader.blob(ref, f"segment {number}")
-            data = decode_segment(raw, number, self._seg_first[number], self._seg_steps[number],
-                                  len(self.register_names), self.pc_index)
-            self._cache[number] = data
-            self._cache_bytes += data.nbytes
-            while self._cache_bytes > self._cache_limit and len(self._cache) > 1:
-                _, evicted = self._cache.popitem(last=False)
-                self._cache_bytes -= evicted.nbytes
+            else:
+                ref = BlobRef(self._seg_offset[number], self._seg_length[number], self._seg_size[number])
+                raw = self._reader.blob(ref, f"segment {number}")
+                data = decode_segment(raw, number, self._seg_first[number], self._seg_steps[number],
+                                      len(self.register_names), self.pc_index)
+                self._cache[number] = data
+            # The segment handed out last has usually just built a lookup table: count it
+            # now, so a search over many segments does not keep them all at their decoded size.
+            recent, self._recent = self._recent, number
+            if recent is not None and recent != number and recent in self._cache:
+                self._account(recent, self._cache[recent])
+            self._account(number, data)
             return data
+
+    def _account(self, number: int, data: SegmentData) -> None:
+        """Count what segment ``number`` holds now (its lookup tables are built lazily) and evict the oldest.
+
+        Called with the lock held; the most recently used segment is never evicted.
+        """
+        grown = data.nbytes - self._cache_sizes.get(number, 0)
+        if not grown:
+            return
+        self._cache_sizes[number] = data.nbytes
+        self._cache_bytes += grown
+        while self._cache_bytes > self._cache_limit and len(self._cache) > 1:
+            evicted, _ = self._cache.popitem(last=False)
+            self._cache_bytes -= self._cache_sizes.pop(evicted, 0)
 
     def _locate(self, step: int) -> tuple:
         self.check_step(step)
@@ -282,11 +313,13 @@ class TraceDB:
             Access(step, data.akind[index], data.aaddr[index], data.access_data(index)) for index in range(start, stop)
         )
 
-    def next_access(self, address: int, step: int, kinds: int = READ_WRITE, length: int = 1) -> Optional[int]:
+    def next_access(self, address: int, step: int, kinds: int = READ_WRITE, length: int = 1,
+                    cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
         """The first step after ``step`` whose instruction accesses ``length`` bytes at ``address``.
 
         ``kinds`` selects reads (:data:`READ`), writes (:data:`WRITE`) or both; a
         read-and-write access matches either.  ``step`` may be -1 to search from the start.
+        ``cancelled()`` is polled before each segment is decoded (:class:`Cancelled`).
         """
         start = step + 1
         if not self._valid_range(address, length) or not kinds & READ_WRITE or start >= self.step_count:
@@ -303,6 +336,7 @@ class TraceDB:
                     break
                 if not self._memory.mask(position, kinds) & lines:
                     continue
+                _poll(cancelled)
                 found = self._scan_accesses(number, page, address, end, kinds, start, None)
                 if found is not None:
                     if best is None or found < best:
@@ -310,10 +344,11 @@ class TraceDB:
                     break
         return best
 
-    def prev_access(self, address: int, step: int, kinds: int = READ_WRITE, length: int = 1) -> Optional[int]:
+    def prev_access(self, address: int, step: int, kinds: int = READ_WRITE, length: int = 1,
+                    cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
         """The last step before ``step`` whose instruction accesses ``length`` bytes at ``address``.
 
-        ``step`` may be the step count to search from the end.
+        ``step`` may be the step count to search from the end; see :meth:`next_access`.
         """
         last = step - 1
         if not self._valid_range(address, length) or not kinds & READ_WRITE or last < 0:
@@ -330,6 +365,7 @@ class TraceDB:
                     break
                 if not self._memory.mask(position, kinds) & lines:
                     continue
+                _poll(cancelled)
                 found = self._scan_accesses(number, page, address, end, kinds, None, last)
                 if found is not None:
                     if best is None or found > best:
@@ -373,8 +409,12 @@ class TraceDB:
 
     # -- executions -------------------------------------------------------------------
 
-    def next_execution(self, address: int, step: int) -> Optional[int]:
-        """The first step after ``step`` (-1: from the start) whose instruction is at ``address``."""
+    def next_execution(self, address: int, step: int,
+                       cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
+        """The first step after ``step`` (-1: from the start) whose instruction is at ``address``.
+
+        ``cancelled()`` is polled before each segment is decoded (:class:`Cancelled`).
+        """
         start = max(step + 1, self.pc_known_from)
         if type(address) is not int or not 0 <= address <= MAX_VALUE or start >= self.step_count:
             return None
@@ -384,6 +424,7 @@ class TraceDB:
         for position in range(entry, stop):
             if not masks[position] & bit:
                 continue
+            _poll(cancelled)
             data = self._segment(self._executions.segs[position])
             offsets = data.pc_offsets(address)
             found = bisect.bisect_left(offsets, start - data.first)
@@ -391,8 +432,12 @@ class TraceDB:
                 return data.first + offsets[found]
         return None
 
-    def prev_execution(self, address: int, step: int) -> Optional[int]:
-        """The last step before ``step`` (the step count: from the end) whose instruction is at ``address``."""
+    def prev_execution(self, address: int, step: int,
+                       cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
+        """The last step before ``step`` (the step count: from the end) whose instruction is at ``address``.
+
+        ``cancelled()`` is polled before each segment is decoded (:class:`Cancelled`).
+        """
         last = min(step - 1, self.step_count - 1)
         if type(address) is not int or not 0 <= address <= MAX_VALUE or last < self.pc_known_from:
             return None
@@ -402,6 +447,7 @@ class TraceDB:
         for position in range(entry, start - 1, -1):
             if not masks[position] & bit:
                 continue
+            _poll(cancelled)
             data = self._segment(self._executions.segs[position])
             offsets = data.pc_offsets(address)
             found = bisect.bisect_right(offsets, last - data.first) - 1

@@ -60,7 +60,7 @@ def test_metadata_version_api_and_type(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
 
 
 def test_name(manifest):
@@ -86,15 +86,20 @@ def test_descriptions(manifest):
         "`mr=`",
         "x86, x86-64, ARM",
         "not affiliated with the Tenet project",
+        "Tenet, by Markus Gaasedelen (MIT), created this trace format.",
+        "uses none of its code",
     ):
         assert phrase in long, phrase
+    # Shown by the Extension Manager instead of the README (whose relative links would break there).
+    assert len(long) >= 100 and "\n## Features\n" in long and "\n## Usage\n" in long
+    assert "](" not in long, "no Markdown links in the Extension Manager text"
 
 
 def test_platforms_and_install_instructions(manifest):
     assert manifest["platforms"] == PLATFORMS
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
-    assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    assert all(text == "Install via the Extension Manager (Plugins > Manage Extensions)." for text in instructions.values())
 
 
 def test_author_dependencies_and_minimum_version(manifest):
@@ -168,6 +173,30 @@ def test_readme_documents_commands_settings_and_credits():
     for credit in ("gaasedelen/tenet", "redthing1/binja_traceflow", "redthing1/binja_rewind", "0vercl0k/wtf",
                    "synacktiv/frinet", "pull/20", "626"):
         assert credit in readme, credit
+    flat = " ".join(readme.split())  # the prose is wrapped: compare with single spaces
+    for licensed in ("(gaasedelen/tenet, MIT)", "(redthing1/binja_traceflow, no license stated)",
+                     "(redthing1/binja_rewind, no license stated)", "(0vercl0k/wtf, MIT)", "(synacktiv/frinet, MIT)"):
+        assert licensed in flat, licensed
+    assert "No code from these projects is used; this implementation follows the public Tenet trace format " \
+           "documentation." in flat
+    assert "\n## Prior art\n" in readme
+    assert "is not affiliated with or endorsed by the Tenet project, Markus Gaasedelen, Synacktiv, Axel Souchet, " \
+           "redthing1 or Vector 35" in flat
+    for author in ("Markus Gaasedelen", "Axel Souchet", "Synacktiv", "Andrew Fasano"):
+        assert author in flat, author
+    # third-party material in the repository is named in the License section
+    license_section = flat.split("## License", 1)[1]
+    assert "Vector35/sample_plugin" in license_section and "tests/fixtures/PROVENANCE.md" in license_section
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    for sentence in (
+        "at most 65,536 fields of a line are read",
+        "more than 16,777,216 (segment, page) pairs is refused",
+        "its table of contents may hold at most 1 MiB, a segment at most 256 MiB",
+        "The sidebar's memory view looks for the last access of each byte in at most 64 segments back",
+        "A next/previous execution or access search that finds nothing",
+        "it runs as a cancellable background task",
+    ):
+        assert sentence in flat, sentence
     for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert target.startswith("https://"), target
 
@@ -178,3 +207,14 @@ def test_no_author_byline_in_the_readme():
     lowered = readme.lower()
     for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de"):
         assert phrase not in lowered, phrase
+
+
+@pytest.mark.parametrize("name", ["README.md", "plugin.json"])
+def test_no_claims_of_superiority(name):
+    """Credit others plainly; claim no 'first', 'only', 'best' or 'better' for this extension."""
+    flat = " ".join(_read(name).lower().split())
+    claim = re.search(r"\b(the|a) (first|only|best|fastest|most complete) (\w+ )?(plugin|extension|tool|port|"
+                      r"implementation|explorer)\b|\bfirst to\b", flat)
+    assert claim is None, claim.group(0)
+    for phrase in ("better than", "faster than", "superior", "unlike tenet", "unlike other"):
+        assert phrase not in flat, phrase

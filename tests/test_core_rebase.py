@@ -6,6 +6,7 @@ import pytest
 
 import tracegen
 from helpers import open_text
+from trace_replay.core.errors import Cancelled
 from trace_replay.core.rebase import (
     MASK64,
     AddressMap,
@@ -142,6 +143,34 @@ def test_slide_is_found_among_thousands_of_candidates():
     assert guess.candidates > 3000
     assert guess.slide == true_slide and guess.confident
     assert len(calls) < 20 * guess.candidates  # wrong candidates are dropped after a few checks
+
+
+def test_slide_inference_can_be_cancelled():
+    """Each candidate costs instruction-length checks through Binary Ninja: cancelled() is polled once per candidate."""
+    generated = tracegen.generate("x86_64", 3000, 31, library_share=0.0)
+    db = open_text(generated.text, segment_steps=128)
+    view_base = 0x180000000
+    true_slide = (view_base + 0x9A5000 - generated.code_base) & MASK64
+    _, lengths = db.sample(16)
+    ranges = [(view_base, view_base + 0x1000000)]
+
+    def verify(address, length):
+        return generated.lengths.get((address - true_slide) & MASK64) == length
+
+    polls = []
+
+    def flips_after_two() -> bool:
+        polls.append(1)
+        return len(polls) > 2
+
+    with pytest.raises(Cancelled):
+        infer_slide(db.executed_pages(), ranges, lengths, verify, cancelled=flips_after_two)
+    assert len(polls) == 3
+    expected = infer_slide(db.executed_pages(), ranges, lengths, verify)
+    assert infer_slide(db.executed_pages(), ranges, lengths, verify, cancelled=lambda: False) == expected
+    assert expected.slide == true_slide
+    with pytest.raises(Cancelled):  # without a verifier too
+        infer_slide([(0x7FF6A0001000, 1)], [(0x140001000, 0x140003000)], cancelled=lambda: True)
 
 
 def test_a_thinned_search_is_not_confidently_wrong():

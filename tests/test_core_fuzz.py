@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import random
+import struct
+import zlib
 
 import tracegen
 from helpers import cache_bytes, fixture_text
@@ -11,7 +14,7 @@ from trace_replay.core import indexer
 from trace_replay.core.arch import X86_64
 from trace_replay.core.errors import CacheError, ParseError
 from trace_replay.core.indexer import IndexOptions, index_trace
-from trace_replay.core.parser import parse_line
+from trace_replay.core.parser import SPLIT_WINDOW, parse_line
 from trace_replay.core.segment import SegmentBuilder, decode_segment
 from trace_replay.core.source import TraceSource
 from trace_replay.core.store import CacheWriter
@@ -84,6 +87,11 @@ def test_fast_tokenizer_agrees_with_the_reference_parser():
     builder = indexer._Builder(CacheWriter(io.BytesIO()), IndexOptions(architecture="x86_64"))
     seeds = [line for line in fixture_text("x64_wtf.trace").splitlines() if line]
     seeds += ["RAX=0x1,Rip=0x2", " rax = 0x5 ,mw=0x10:00", "eflags=0x246,rflags=0x2", "mR=0x1:02"]
+    # lines longer than SPLIT_WINDOW are split a field at a time: both paths are compared
+    long_seeds = [",".join(["rax=0x1", "mw=0x10:00", "rip=0x2", "bogus", ""] * 2000),
+                  ",".join([" RAX = 0x5 ", "mR=0x20:0102", ",", "zz=0xGG", "eflags=0x246"] * 1500)]
+    assert all(len(seed) > SPLIT_WINDOW for seed in long_seeds)
+    seeds += long_seeds
     for _ in range(ITERATIONS):
         line = mutate_text(rng, rng.choice(seeds)).strip()
         fast_registers, fast_accesses, fast_bad = builder._tokenize(line)
@@ -150,6 +158,69 @@ def test_reading_damaged_caches():
         except CacheError:
             pass
     assert opened  # some mutations land in unused bytes and still open
+
+
+def test_indexing_damaged_containers():
+    """Byte-level damage to the gzip and UTF-16 containers ends in a cache or a ParseError, nothing else."""
+    rng = random.Random(1006)
+    texts = [fixture_text(name) for name in ("x86_frame.trace", "x64_wtf.trace", "arm_thumb.trace", "aarch64_frida.trace")]
+    containers = (
+        lambda text: gzip.compress(text.encode("utf-8")),
+        lambda text: text.encode("utf-16"),  # with a byte-order mark
+        lambda text: gzip.compress(text.encode("utf-16")),
+    )
+    built = 0
+    for _ in range(ITERATIONS):
+        data = mutate_bytes(rng, rng.choice(containers)(rng.choice(texts)))
+        sink = io.BytesIO()
+        try:
+            index_trace(TraceSource(io.BytesIO(data), "f"), sink)
+        except ParseError:
+            continue
+        built += 1
+        db = TraceDB.from_file(sink)
+        db.registers(db.step_count - 1)
+        db.next_execution(0x401000, -1)
+    assert built  # damage in unused bytes (or in the data of one line) still gives a trace
+
+
+def _toc_text(raw: bytes) -> tuple:
+    _, offset, length, _ = struct.unpack("<8sQII", raw[-24:])
+    return zlib.decompress(raw[offset:offset + length]).decode("utf-8"), offset
+
+
+def _with_toc_text(raw: bytes, offset: int, text: str) -> bytes:
+    packed = zlib.compress(text.encode("utf-8", "surrogatepass"))
+    return raw[:offset] + packed + struct.pack("<8sQII", b"TRRTOC01", offset, len(packed), zlib.crc32(packed))
+
+
+def test_reading_caches_with_damaged_tables_of_contents():
+    """The JSON of a table of contents, damaged with a valid checksum: the reader raises only CacheError."""
+    rng = random.Random(1007)
+    caches = [
+        cache_bytes(fixture_text("x86_frame.trace"), segment_steps=4),
+        cache_bytes(tracegen.generate("aarch64", 60, 2).text, segment_steps=16),
+    ]
+    tocs = [(raw,) + _toc_text(raw) for raw in caches]
+    opened = 0
+    for _ in range(ITERATIONS):
+        raw, text, offset = rng.choice(tocs)
+        data = _with_toc_text(raw, offset, mutate_text(rng, text))
+        try:
+            db = TraceDB.from_file(io.BytesIO(data))
+        except CacheError:
+            continue
+        opened += 1
+        try:
+            for step in (0, db.step_count - 1):
+                db.registers(step)
+                db.accesses(step)
+                db.memory(step, 0x19FF60, 16)
+            db.next_access(0x19FF6C, -1)
+            db.prev_execution(0x401000, db.step_count)
+        except CacheError:
+            pass
+    assert opened  # changes to unchecked text (a file name, a warning) still open
 
 
 def test_decoding_damaged_segments():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 
@@ -25,6 +26,11 @@ from PySide6 import FAKE as _QT_FAKE  # noqa: E402
 
 assert getattr(binaryninja, "FAKE", False), "the real binaryninja module was imported"
 assert _QT_FAKE, "the real PySide6 was imported"
+# The fake binaryninjaui refuses a headless import and binaryninja.reset() forgets it, so it is
+# located, not imported (find_spec does not run the module).
+_UI_SPEC = importlib.util.find_spec("binaryninjaui")
+assert _UI_SPEC is not None and os.path.abspath(_UI_SPEC.origin).startswith(FAKE_DIR), (
+    "the real binaryninjaui would be imported")
 
 
 @pytest.fixture(autouse=True)

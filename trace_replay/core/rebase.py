@@ -20,6 +20,8 @@ import bisect
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Sequence
 
+from .errors import Cancelled
+
 __all__ = ("MASK64", "AddressMap", "Region", "SlideGuess", "infer_slide", "normalize_ranges", "regions")
 
 MASK64 = (1 << 64) - 1
@@ -187,6 +189,11 @@ def _signed(slide: int) -> int:
     return slide - (1 << 64) if slide >> 63 else slide
 
 
+def _poll(cancelled: Optional[Callable[[], bool]]) -> None:
+    if cancelled is not None and cancelled():
+        raise Cancelled("inferring the load address was cancelled")
+
+
 def _check(slide: int, ranges: tuple, addresses: list, lengths: list,
            verify: Callable[[int, int], bool]) -> tuple:
     """``(verified, checked)``: instruction lengths of the samples that ``slide`` maps into ``ranges``.
@@ -219,6 +226,7 @@ def infer_slide(
     verify: Optional[Callable[[int, int], bool]] = None,
     alignment: int = PAGE,
     max_candidates: int = 4096,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> SlideGuess:
     """The slide that best maps the executed pages onto ``view_ranges``.
 
@@ -232,7 +240,8 @@ def infer_slide(
     in all).  With ``verify``, every candidate is checked with instruction lengths and
     the one with the most matches wins (a candidate that matches the first 24 samples at
     90% or better is taken at once); without it, only the share of executed code that
-    lands in the ranges can be compared, for the first candidates.
+    lands in the ranges can be compared, for the first candidates.  ``cancelled()`` is
+    polled once per candidate (:class:`~.errors.Cancelled`).
     """
     ranges = normalize_ranges(view_ranges)
     pages = [(int(page), int(weight)) for page, weight in executed_pages]
@@ -251,8 +260,10 @@ def infer_slide(
                     seen.add(slide)
                     candidates.append(slide)
     if verify is None or not lengths:
-        scored = [(_mapped_share(pages, total, slide, ranges, starts), -order, slide)
-                  for order, slide in enumerate(candidates[:UNVERIFIED_CANDIDATES])]
+        scored = []
+        for order, slide in enumerate(candidates[:UNVERIFIED_CANDIDATES]):
+            _poll(cancelled)
+            scored.append((_mapped_share(pages, total, slide, ranges, starts), -order, slide))
         share, _, slide = max(scored)
         return SlideGuess(slide if share else 0, share, 0, 0, len(candidates))
     samples = sorted((int(address), int(length)) for address, length in lengths)
@@ -260,6 +271,7 @@ def infer_slide(
     sizes = [length for _, length in samples]
     best: Optional[tuple] = None  # (slide, verified, checked); the identity comes first and wins ties
     for slide in candidates:
+        _poll(cancelled)
         verified, checked = _check(slide, ranges, addresses, sizes, verify)
         if best is None or verified > best[1] or (verified == best[1] and checked - verified < best[2] - best[1]):
             best = (slide, verified, checked)

@@ -26,18 +26,20 @@ branch; the current Frinet writes its own binary format, which is not read here)
 the same text with a different convention: it puts each instruction's own address on the
 line together with that instruction's results, where Tenet's Pin tracer and wtf put the
 address of the *next* instruction (see [Steps, registers and memory](#steps-registers-and-memory)).
-Its traces load, but registers and memory accesses show up one step off.
+Such traces load, but this extension does not adjust for that convention, so their
+registers and memory accesses show up one step off.
 
 ## Why
 
-Tenet is an IDA Pro plugin. Its README lists "Binary Ninja support" under future work
-and its FAQ answers a port with "Possibly, but not anytime soon"; the Binary Ninja
+[Tenet](https://github.com/gaasedelen/tenet), by Markus Gaasedelen, is an IDA Pro plugin
+and the reference for exploring these traces. Binary Ninja users have asked for something
+similar: the Binary Ninja
 [plugin wish list](https://github.com/Vector35/binaryninja-api/discussions/626) (#626)
-lists "Tenet support for BN", pointing at an initial port in
-[gaasedelen/tenet pull request #20](https://github.com/gaasedelen/tenet/pull/20), which
-has not been merged. This extension is an independent implementation for Binary Ninja:
-it reads the documented trace format with its own code and does not use, replace or
-speak for Tenet.
+lists "Tenet support for BN", and an initial port has been proposed to Tenet itself in
+[gaasedelen/tenet pull request #20](https://github.com/gaasedelen/tenet/pull/20). This
+extension is a modest, independent helper for Binary Ninja in the meantime: it reads the
+documented trace format with its own code, covers only part of what Tenet offers, and
+does not use, replace or speak for Tenet.
 
 ## Installation
 
@@ -97,7 +99,7 @@ in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybin
 | Command | What it does |
 | --- | --- |
 | Load Trace... | Loads a trace (plain text or gzip-compressed) for this binary in the background and opens it in the sidebar. |
-| Reload Last Trace | Loads the trace this database used last time again. |
+| Reload Last Trace | Shows the path of the trace this database used last time and loads it again once you confirm. A network or device path saved in the database (`\\host\share\...`) is refused: open such a trace with Load Trace... |
 | Close Trace | Closes the trace of this binary and removes the highlight. |
 | Trace Summary | Reports the architecture, step and access counts, the mapping onto the binary, the most executed pages, the bookmarks and any lines that could not be read. |
 | Go to Step... | Moves to a step number. |
@@ -106,14 +108,17 @@ in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybin
 | Step Over Backward | Right after a return, moves back to the call it returned from; otherwise one instruction back. |
 | Skip to Binary Code | Moves forward to the next instruction that belongs to the binary, skipping library code. |
 | Next Execution Here / Previous Execution Here | Moves to the next or previous time the instruction at the cursor runs. |
-| Next Access to Address... / Previous Access to Address... | Asks for an address, a size and the kind of access (read or write, write, read) and moves to the next or previous instruction that accesses it. |
+| Next Access to Address... / Previous Access to Address... | Asks for an address, a size (1 to 65,536 bytes) and the kind of access (read or write, write, read) and moves to the next or previous instruction that accesses it. |
 | Set Trace Base... | Says where the binary was loaded in the traced process (the address of its first byte at run time). |
 | Infer Trace Base | Works the load address out again from the trace (see below). |
 | Toggle Bookmark | Bookmarks the current step, or removes its bookmark. |
 | Next Bookmark / Previous Bookmark | Moves to the next or previous bookmark. |
 
 Navigation that finds nothing (an address never written again, an instruction that
-does not run again) says so and leaves the position unchanged.
+does not run again) says so and leaves the position unchanged. The searches behind Step
+Over, Step Over Backward, the execution and access commands (and the sidebar's buttons
+for them) and Infer Trace Base run as background tasks that can be cancelled from the
+status bar; the trace moves when the search is done, unless it was moved meanwhile.
 
 ## Steps, registers and memory
 
@@ -191,10 +196,17 @@ lookup took about 2 ms (median; 5 ms at the 90th percentile). Peak traced Python
 while indexing 3 million lines stayed under 2 MB (`TRACE_REPLAY_PERF=1` runs that
 benchmark). Traces with long lines and many large memory accesses index more slowly.
 
-Damaged or hostile traces stay bounded too: register names beyond the 64 kept are not
-remembered, at most 16,384 fields or 8 MiB of memory data are held while the
-architecture is being detected, and a segment is closed by its encoded size (register
-changes and access records included), not only by its step count.
+Damaged or hostile input has hard limits. Lines over 64 MiB are skipped, and at most
+65,536 fields of a line are read (the rest is skipped and counted); a long line is split
+one field at a time. Register names beyond the 64 kept are not remembered, at most
+16,384 fields or 8 MiB of memory data are held while the architecture is being
+detected, and a segment is closed by its encoded size (register changes and access
+records included), not only by its step count. The page index costs a few dozen bytes
+per (segment, page) pair while reading and about a hundred more per distinct page at the
+end, so a trace that touches more than 16,777,216 (segment, page) pairs is refused with
+an error instead of running out of memory. A cache file is checked before anything in
+it is decompressed: its table of contents may hold at most 1 MiB, a segment at most
+256 MiB and no more steps than the segment size it was written with.
 
 ## Trace format details
 
@@ -204,8 +216,9 @@ changes and access records included), not only by its step count.
 * `mr=`, `mw=` and `mrw=` give a hex address, a colon and the bytes as hex digit pairs
   (upper or lower case).
 * A line with no readable field is skipped and counted; a damaged field is skipped
-  without losing the rest of its line; lines over 64 MiB and accesses over 1 MiB are
-  skipped. The **Trace Summary** lists the first problems with their line numbers.
+  without losing the rest of its line; lines over 64 MiB, accesses over 1 MiB and the
+  fields of a line past the first 65,536 are skipped. The **Trace Summary** lists the
+  first problems with their line numbers.
 * Plain text (ASCII or UTF-8, with or without a byte-order mark), UTF-16 with a
   byte-order mark, and gzip-compressed files are read.
 * Register sets: x86 (`eax` ... `eip`), x86-64 (`rax` ... `r15`, `rip`), ARM (`r0` ...
@@ -232,10 +245,11 @@ changes and access records included), not only by its step count.
 ## Scripting
 
 The core is plain Python 3.10+ with no dependencies. With this repository's folder on
-`sys.path` (outside Binary Ninja, for batch work on traces):
+`sys.path` (outside Binary Ninja, for batch work on traces), `trace_replay.files` opens a
+trace through its cache:
 
 ```python
-from trace_replay.core.loader import load_trace
+from trace_replay.files import load_trace
 from trace_replay.core.parser import WRITE
 
 db, reused = load_trace("run.trace", "run.trace.trcache")
@@ -269,11 +283,17 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
 * Memory is only what the trace shows: bytes no instruction touched are unknown, and
   writes made outside the traced thread (system calls filling buffers, other threads,
   devices) are invisible, as in any trace.
-* The memory view looks for the last access of each byte in at most 512 segments back
-  (about 2 million steps with the default segment size), and as far ahead for a later
-  read; a byte touched only further away shows `??`, and the status line says when that
-  limit was reached. Repeated views of the same memory are fast: the bytes each segment
-  touches are remembered after the first look.
+* The sidebar's memory view looks for the last access of each byte in at most 64
+  segments back (about 262,000 steps with the default segment size), and as far ahead
+  for a later read; a byte touched only further away shows `??`, and the status line
+  says when that limit was reached. `TraceDB.memory` and `TraceSession.memory_rows` in
+  scripts look 512 segments each way by default (a `budget` argument changes it).
+  Repeated views of the same memory are fast: the bytes each segment touches are
+  remembered after the first look.
+* A next/previous execution or access search that finds nothing (an instruction that
+  never runs again, a byte never touched again) decodes every segment that touches that
+  64-byte line, which can take seconds on a large trace with busy code or data next to
+  it; it runs as a cancellable background task.
 * Call-level navigation recognises calls from their effects (a pushed return address on
   x86/x86-64, a new link register value on ARM/AArch64) and returns by the stack pointer
   coming back; unusual control flow (exceptions, `longjmp`, tail calls into code that
@@ -284,31 +304,50 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   4,096 steps rather than per step; run markers for an instruction that runs in more than
   64 segments are drawn per segment.
 
-## Prior art and credits
+## Prior art
 
-* [Tenet](https://github.com/gaasedelen/tenet) (gaasedelen/tenet, MIT) defined the trace
-  format and its tracers, and is the reference for exploring such traces in IDA Pro.
-  This extension follows the format as documented in Tenet's tracer README; it contains
-  no Tenet code and is not affiliated with or endorsed by the Tenet project.
-* [binja_traceflow](https://github.com/redthing1/binja_traceflow) (redthing1/binja_traceflow)
-  is a trace replay plugin for Binary Ninja for stepping through a binary's control flow.
-* [binja_rewind](https://github.com/redthing1/binja_rewind) (redthing1/binja_rewind)
-  brings record-and-replay (time-travel) debugging to Binary Ninja with the w1tn3ss
-  engine.
-* Binary Ninja's debugger can also replay WinDbg time-travel traces and rr recordings,
-  which record far more than a Tenet trace but need those tools.
-* The test traces follow the line syntax of Tenet's tracers,
-  [wtf](https://github.com/0vercl0k/wtf) (0vercl0k/wtf) and the legacy tracer of
-  [Frinet](https://github.com/synacktiv/frinet) (synacktiv/frinet); all fixtures in
-  `tests/fixtures` are hand-written.
+This extension builds on the work below, with sincere thanks to the people behind it.
+
+* [Tenet](https://github.com/gaasedelen/tenet) (gaasedelen/tenet, MIT), by Markus
+  Gaasedelen, created this trace format, its tracers and the way of exploring a trace
+  (timeline, registers, memory, previous and next access) that this extension follows in
+  a small way. Tenet remains the reference tool for exploring such traces (in IDA Pro),
+  and its tracer documentation (`tracers/README.md`) is the specification read here.
+* [what the fuzz (wtf)](https://github.com/0vercl0k/wtf) (0vercl0k/wtf, MIT), by Axel
+  Souchet, writes Tenet traces with `--trace-type=tenet`, and the PANDA-based tracer
+  contributed by Andrew Fasano (listed in Tenet's tracer documentation) records them too.
+* [Frinet](https://github.com/synacktiv/frinet) (synacktiv/frinet, MIT), by Synacktiv,
+  began as a fork of Tenet; the Frida tracer on its `legacy` branch writes the same text
+  format.
+* [binja_traceflow](https://github.com/redthing1/binja_traceflow) (redthing1/binja_traceflow,
+  no license stated), a trace replay plugin for Binary Ninja for stepping through a
+  binary's control flow, and [binja_rewind](https://github.com/redthing1/binja_rewind)
+  (redthing1/binja_rewind, no license stated), which brings record-and-replay
+  (time-travel) debugging to Binary Ninja with the w1tn3ss engine, are Binary Ninja
+  projects in this area and well worth a look.
+* Binary Ninja's own debugger, by Vector 35, replays WinDbg time-travel traces and rr
+  recordings, which record far more than a Tenet trace.
+* The test traces imitate the line syntax of Tenet's tracers, wtf and the legacy tracer
+  of Frinet; all fixtures in `tests/fixtures` are hand-written synthetic data (see
+  `tests/fixtures/PROVENANCE.md`).
+
+No code from these projects is used; this implementation follows the public Tenet trace
+format documentation. Tenet Trace Explorer is a modest, partial and independent helper:
+it is not affiliated with or endorsed by the Tenet project, Markus Gaasedelen, Synacktiv,
+Axel Souchet, redthing1 or Vector 35, and the name Tenet appears in it only to say which
+trace format it reads. Any mistakes in it are its own.
 
 ## Development
 
 The logic lives in `trace_replay/core/` and uses only the Python standard library: the
-line format (`parser`), reading files (`source`), register tables (`arch`), the streaming
-indexer and its segments and page index (`indexer`, `segment`, `pageindex`), the cache
-container (`store`), queries (`tracedb`), rebasing (`rebase`), call-level navigation
-(`calls`) and the session the views are built from (`session`).
+line format (`parser`), reading trace text (`source`), register tables (`arch`), the
+streaming indexer and its segments and page index (`indexer`, `segment`, `pageindex`),
+the cache container (`store`), queries (`tracedb`), cache reuse (`loader`), rebasing
+(`rebase`), call-level navigation (`calls`) and the session the views are built from
+(`session`). The core reads and writes only the file objects it is handed;
+`trace_replay/files.py` opens trace and cache files and writes new caches (its only
+file deletion removes the unfinished cache file it has just created, when indexing fails
+or is cancelled).
 `trace_replay/bn_adapter.py` translates between Binary Ninja and the core,
 `trace_replay/plugin.py` registers the settings and commands, and
 `trace_replay/sidebar.py` draws the sidebar (it is imported only when Binary Ninja runs
@@ -342,5 +381,11 @@ only the self-contained ones:
 | `PYSIDE6_STUBS` | Directory of PySide6 type stubs to check the fake PySide6 against. |
 
 ## License
+
+Third-party material: `.github/workflows/release.yml` is the release workflow of
+[Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT), copied
+unchanged as that file invites plugin authors to do. The test traces in `tests/fixtures`
+are synthetic files written for this repository (`tests/fixtures/PROVENANCE.md`); no
+third-party data is bundled.
 
 MIT, see [LICENSE](LICENSE).

@@ -26,8 +26,9 @@ TEST_FILES = _python_files(os.path.join(ROOT, "tests"))
 BN_FILES = {os.path.join(PACKAGE, name) for name in ("bn_adapter.py", "plugin.py", "sidebar.py")}
 UI_FILES = {os.path.join(PACKAGE, "sidebar.py")}
 """The only module that imports binaryninjaui and PySide6; it is itself imported lazily."""
-DELETE_ALLOWED = {(os.path.join(PACKAGE, "core", "indexer.py"), "_discard")}
-"""Removing the unfinished cache file the indexer itself created is the one file deletion."""
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "files.py"), "_remove_own_partial_file")}
+"""The one file deletion: the unfinished cache file that ``files.build_cache_file`` created in the
+same call (its only caller, checked in ``tests/test_files.py``)."""
 
 
 def _rel(path: str) -> str:
@@ -58,6 +59,7 @@ def test_the_required_layout_exists():
         "trace_replay/bn_adapter.py",
         "trace_replay/plugin.py",
         "trace_replay/sidebar.py",
+        "trace_replay/files.py",
         "trace_replay/core/__init__.py",
         "trace_replay/core/errors.py",
         "trace_replay/core/parser.py",
@@ -88,12 +90,29 @@ def test_the_required_layout_exists():
         "tests/test_manifest.py",
         "tests/test_registration.py",
         "tests/test_core_fuzz.py",
+        "tests/test_files.py",
     } <= tests
     for module in ("parser", "source", "arch", "indexer", "segment", "pageindex", "store", "tracedb", "loader",
-                   "rebase", "calls", "session", "bookmarks", "model", "textfmt"):
+                   "rebase", "calls", "session", "bookmarks", "model", "textfmt", "errors"):
         assert f"tests/test_core_{module}.py" in tests, module
     fixtures = os.listdir(os.path.join(ROOT, "tests", "fixtures"))
-    assert {"x86_frame.trace", "x64_wtf.trace", "arm_thumb.trace", "aarch64_frida.trace"} <= set(fixtures)
+    assert {"x86_frame.trace", "x64_wtf.trace", "arm_thumb.trace", "aarch64_frida.trace", "PROVENANCE.md"} <= set(
+        fixtures)
+
+
+def test_every_fixture_is_small_synthetic_and_documented():
+    """Bundled test data: own synthetic files under 64 KiB, each listed in PROVENANCE.md with its licence."""
+    folder = os.path.join(ROOT, "tests", "fixtures")
+    with open(os.path.join(folder, "PROVENANCE.md"), encoding="utf-8") as handle:
+        provenance = handle.read()
+    flat = " ".join(provenance.split())
+    assert "MIT" in flat and "hand-written" in flat and "No third-party" in flat
+    names = sorted(name for name in os.listdir(folder) if name != "PROVENANCE.md")
+    assert names, "no fixtures"
+    for name in names:
+        path = os.path.join(folder, name)
+        assert os.path.isfile(path) and os.path.getsize(path) <= 64 * 1024, name
+        assert f"`{name}`" in provenance, f"{name} is not listed in tests/fixtures/PROVENANCE.md"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -190,6 +209,27 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
             if func.attr in DANGEROUS_OS:
                 assert (path, name) in DELETE_ALLOWED, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+
+
+FILE_SYSTEM_MODULES = {"os", "tempfile", "shutil", "pathlib", "glob", "fileinput", "mmap", "filecmp", "ntpath",
+                       "posixpath"}
+FILE_OPENERS = {("io", "open"), ("io", "FileIO"), ("gzip", "open"), ("bz2", "open"), ("lzma", "open"),
+                ("codecs", "open"), ("zipfile", "ZipFile"), ("tarfile", "open")}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_no_file_io(path):
+    """The core reads and writes only the file objects it is handed; trace_replay/files.py opens files by name."""
+    tree = _tree(path)
+    for level, module, _ in _imports(tree):
+        assert level or module.split(".")[0] not in FILE_SYSTEM_MODULES, f"{_rel(path)} imports {module}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                assert func.id != "open", f"{_rel(path)}:{node.lineno} opens a file"
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                assert (func.value.id, func.attr) not in FILE_OPENERS, f"{_rel(path)}:{node.lineno} opens a file"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)

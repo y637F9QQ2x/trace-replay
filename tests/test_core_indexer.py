@@ -1,16 +1,18 @@
-"""The streaming indexer: steps, attribution, statistics, architectures, segments, progress, files."""
+"""The streaming indexer: steps, attribution, statistics, architectures, segments, progress.
+
+Writing a cache file on disk is ``trace_replay.files`` (``tests/test_files.py``).
+"""
 
 from __future__ import annotations
 
 import io
-import os
 
 import pytest
 
 from helpers import cache_bytes, fixture_text, open_text, read_toc
 from trace_replay.core import indexer
 from trace_replay.core.errors import Cancelled, ParseError
-from trace_replay.core.indexer import IndexOptions, TraceStats, build_cache_file, index_trace
+from trace_replay.core.indexer import IndexOptions, TraceStats, index_trace
 from trace_replay.core.parser import READ, WRITE, ParseLimits
 from trace_replay.core.source import TraceSource
 from trace_replay.core.tracedb import TraceDB
@@ -159,6 +161,15 @@ def test_warnings_are_capped():
     assert len(db.stats.warnings) == 5 and db.stats.malformed_lines == 30
 
 
+def test_the_cache_keeps_at_most_a_thousand_warnings():
+    """A script may raise max_warnings; the table of contents still stays small (the counts stay exact)."""
+    text = "eax=0x1,eip=0x10\n" + "junk\n" * 3000
+    raw = cache_bytes(text, limits=ParseLimits(max_warnings=5000))
+    assert len(read_toc(raw)[0]["stats"]["warnings"]) == indexer.MAX_STORED_WARNINGS == 1000
+    db = TraceDB.from_file(io.BytesIO(raw))
+    assert len(db.stats.warnings) == 1000 and db.stats.malformed_lines == 3000 and db.stats.lines == 3001
+
+
 def test_progress_and_cancellation(monkeypatch):
     monkeypatch.setattr(indexer, "PROGRESS_LINES", 10)
     text = "".join(f"eip={0x10 + index:#x}\n" for index in range(35))
@@ -213,34 +224,3 @@ def test_stats_json_round_trip():
     bad = stats.to_json()
     bad["lines"] = True
     assert TraceStats.from_json(bad) is None
-
-
-def test_build_cache_file(tmp_path):
-    trace = tmp_path / "run.trace"
-    trace.write_text(fixture_text("x86_frame.trace"))
-    cache = tmp_path / "nested" / "folder" / "run.trcache"
-    toc = build_cache_file(str(trace), str(cache))
-    assert toc["steps"] == 21
-    assert cache.is_file() and not (tmp_path / "nested" / "folder" / "run.trcache.partial").exists()
-    with TraceDB.open(str(cache)) as db:
-        assert db.step_count == 21 and db.source_name == "run.trace"
-
-
-def test_build_cache_file_removes_the_partial_file(tmp_path, monkeypatch):
-    bad = tmp_path / "bad.trace"
-    bad.write_text("nothing useful\n")
-    cache = tmp_path / "bad.trcache"
-    with pytest.raises(ParseError):
-        build_cache_file(str(bad), str(cache))
-    assert not cache.exists() and not (tmp_path / "bad.trcache.partial").exists()
-    monkeypatch.setattr(indexer, "PROGRESS_LINES", 1)
-    good = tmp_path / "good.trace"
-    good.write_text(fixture_text("x86_frame.trace"))
-    with pytest.raises(Cancelled):
-        build_cache_file(str(good), str(cache), cancelled=lambda: True)
-    assert not os.listdir(tmp_path) == [] and not cache.exists()
-    assert not (tmp_path / "bad.trcache.partial").exists()
-
-
-def test_discard_ignores_missing_files(tmp_path):
-    indexer._discard(str(tmp_path / "missing"))

@@ -17,6 +17,7 @@ import json
 import os
 import traceback
 import weakref
+from collections import OrderedDict
 from typing import Any, Callable, Optional
 
 import binaryninja as bn
@@ -59,6 +60,8 @@ CACHE_IN_USER_FOLDER = "Binary Ninja user folder"
 CACHE_OFF = "Do not keep a cache"
 CACHE_FOLDER = "trace_replay_cache"
 MAX_ADDRESS = (1 << 64) - 1
+MAX_CLOSED_KEYS = 256
+"""Closed files remembered by :class:`TraceController`, so a trace that finishes loading late is not attached."""
 
 
 # ------------------------------------------------------------------- logging
@@ -219,21 +222,31 @@ def _empty_state() -> dict:
     return {"format": STATE_FORMAT, "traces": {}, "last": None}
 
 
-def load_state(bv: Any) -> dict:
-    """The database's saved trace state (an empty state when there is none or it is unreadable)."""
+def _read_state(bv: Any) -> tuple:
+    """``(state, newer)``: the saved state as :func:`load_state` returns it, and whether a newer
+    release of the extension saved it (in a format this one does not read)."""
     try:
         raw = bv.query_metadata(METADATA_KEY)
     except Exception:
-        return _empty_state()
+        return _empty_state(), False
     try:
         state = json.loads(raw) if isinstance(raw, str) else None
-    except ValueError:
+    except (ValueError, RecursionError, MemoryError):
+        # corrupt or crafted metadata (deeply nested JSON exhausts the recursion limit)
         state = None
-    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT or not isinstance(state.get("traces"), dict):
-        return _empty_state()
+    if not isinstance(state, dict):
+        return _empty_state(), False
+    version = state.get("format")
+    if version != STATE_FORMAT or not isinstance(state.get("traces"), dict):
+        return _empty_state(), type(version) is int and version > STATE_FORMAT
     traces = {key: value for key, value in state["traces"].items() if isinstance(key, str) and isinstance(value, dict)}
     last = state.get("last") if isinstance(state.get("last"), str) else None
-    return {"format": STATE_FORMAT, "traces": traces, "last": last}
+    return {"format": STATE_FORMAT, "traces": traces, "last": last}, False
+
+
+def load_state(bv: Any) -> dict:
+    """The database's saved trace state (an empty state when there is none or it is unreadable)."""
+    return _read_state(bv)[0]
 
 
 def save_state(bv: Any, state: dict) -> bool:
@@ -246,8 +259,15 @@ def save_state(bv: Any, state: dict) -> bool:
 
 
 def remember_trace(bv: Any, session: TraceSession) -> None:
-    """Save the session's trace path, slide and bookmarks in the database metadata."""
-    state = load_state(bv)
+    """Save the session's trace path, slide and bookmarks in the database metadata.
+
+    State saved by a newer release (a format this one does not read) is left unchanged;
+    unreadable state is replaced.
+    """
+    state, newer = _read_state(bv)
+    if newer:
+        log_warn("the trace state in this database was saved by a newer Tenet Trace Explorer; it is left unchanged")
+        return
     key = session.db.source_fingerprint
     traces = state["traces"]
     used = [entry.get("used") for entry in traces.values()]
@@ -257,9 +277,15 @@ def remember_trace(bv: Any, session: TraceSession) -> None:
         "bookmarks": session.bookmarks.to_json(),
         "used": max([value for value in used if type(value) is int] + [0]) + 1,
     }
-    while len(traces) > MAX_REMEMBERED_TRACES:
-        oldest = min(traces, key=lambda name: traces[name].get("used") if type(traces[name].get("used")) is int else 0)
-        del traces[oldest]
+    if len(traces) > MAX_REMEMBERED_TRACES:
+        # One stable sort: the least recently used go first, the earliest saved of equals
+        # before the others; the new entry has the highest "used" and always stays.
+        def last_used(name: str) -> int:
+            value = traces[name].get("used")
+            return value if type(value) is int else 0
+
+        keep = set(sorted(traces, key=last_used)[len(traces) - MAX_REMEMBERED_TRACES:])
+        state["traces"] = {name: entry for name, entry in traces.items() if name in keep}
     state["last"] = key
     save_state(bv, state)
 
@@ -311,6 +337,8 @@ class TraceController:
         self._sessions: dict = {}
         self._views: dict = {}
         self._handlers: dict = {}
+        self._closed: OrderedDict = OrderedDict()
+        """:func:`view_key` of the files Binary Ninja closed (the latest :data:`MAX_CLOSED_KEYS`)."""
         self._listeners: list = []
         self.follow = follow or (lambda: True)
         self.highlight = highlight or (lambda: True)
@@ -385,6 +413,17 @@ class TraceController:
         bv = self._views.get(key)
         return self.detach(bv) if bv is not None else False
 
+    def mark_closed(self, key: Any) -> None:
+        """Remember that the file with this :func:`view_key` was closed (a trace loading for it is dropped)."""
+        self._closed[key] = None
+        self._closed.move_to_end(key)
+        while len(self._closed) > MAX_CLOSED_KEYS:
+            self._closed.popitem(last=False)
+
+    def is_closed(self, bv: Any) -> bool:
+        """Whether Binary Ninja closed the file of ``bv`` (see :meth:`mark_closed`)."""
+        return bv is not None and view_key(bv) in self._closed
+
     def _changed(self, key: Any, change: str) -> None:
         bv = self._views.get(key)
         session = self._sessions.get(key)
@@ -419,8 +458,11 @@ CONTROLLER = TraceController()
 """The controller the plugin's commands and sidebar share."""
 
 
-def guess_mapping(bv: Any, session: TraceSession) -> tuple:
-    """``(AddressMap, SlideGuess)``: the view's code ranges with the inferred slide (the session is not changed)."""
+def guess_mapping(bv: Any, session: TraceSession, cancelled: Optional[Callable[[], bool]] = None) -> tuple:
+    """``(AddressMap, SlideGuess)``: the view's code ranges with the inferred slide (the session is not changed).
+
+    ``cancelled()`` is polled once per candidate slide (:class:`~.core.errors.Cancelled`).
+    """
     ranges = tuple(code_ranges(bv))
-    guess = session.guess_slide(instruction_verifier(bv), ranges)
+    guess = session.guess_slide(instruction_verifier(bv), ranges, cancelled=cancelled)
     return AddressMap(guess.slide, ranges), guess

@@ -38,6 +38,50 @@ def test_transposition_keeps_segments_sorted_per_page():
         assert list(index.page_segments(page)) == [seg for seg, _, _ in expected]
 
 
+def _reference(entries: list) -> tuple:
+    """The page-major transposition written the obvious way: ``(pages, starts, segs, masks)``."""
+    pages = sorted({page for _, page, _, _ in entries})
+    starts, segs, reads, writes = [0], [], [], []
+    for page in pages:
+        for seg, entry_page, read, write in entries:
+            if entry_page == page:
+                segs.append(seg)
+                reads.append(read)
+                writes.append(write)
+        starts.append(len(segs))
+    return pages, starts, segs, [reads, writes]
+
+
+def test_transposition_matches_a_reference_on_random_columns():
+    rng = random.Random(2024)
+    for _ in range(2000):
+        entries = []
+        for seg in range(rng.randrange(0, 12)):
+            pool = rng.choice((range(4), range(64), range(1 << 52, (1 << 52) + 5)))
+            for page in sorted(rng.sample(pool, rng.randrange(0, min(5, len(pool)) + 1))):
+                entries.append((seg, page, rng.getrandbits(64), rng.getrandbits(64)))
+        index = build(entries)
+        index.check(12)
+        pages, starts, segs, masks = _reference(entries)
+        assert list(index.pages) == pages and list(index.starts) == starts and list(index.segs) == segs
+        assert [list(column) for column in index.masks] == masks
+
+
+def test_check_requires_ascending_segments_within_each_page():
+    def index(segs: list) -> PageIndex:
+        return PageIndex(array(U64, [5]), array(U64, [0, len(segs)]), array(U32, segs), (array(U64, [1] * len(segs)),))
+
+    index([1, 3]).check(4)
+    with pytest.raises(CacheError, match="not ascending"):
+        index([3, 1]).check(4)
+    with pytest.raises(CacheError, match="not ascending"):
+        index([2, 2]).check(4)
+    with pytest.raises(CacheError, match="does not exist"):
+        index([1, 4]).check(4)
+    two_pages = PageIndex(array(U64, [5, 6]), array(U64, [0, 2, 4]), array(U32, [0, 3, 1, 2]), (array(U64, [1] * 4),))
+    two_pages.check(4)  # the order starts again on each page
+
+
 def test_lookups():
     index = build([(0, 5, 1, 0), (2, 5, 2, 4), (2, 9, 8, 0), (7, 5, 16, 32)])
     assert index.span(5) == (0, 3)

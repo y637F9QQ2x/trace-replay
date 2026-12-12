@@ -9,7 +9,7 @@ import pytest
 
 import tracegen
 from helpers import cache_bytes, fixture_text, open_fixture, open_text, rewrite_toc
-from trace_replay.core.errors import CacheError
+from trace_replay.core.errors import CacheError, Cancelled
 from trace_replay.core.model import INFERRED, KNOWN, UNKNOWN
 from trace_replay.core.parser import READ, READ_WRITE, WRITE
 from trace_replay.core import tracedb as tracedb_module
@@ -233,22 +233,97 @@ def test_cache_eviction_keeps_answers_right():
     assert len(small._cache) == 1
 
 
-def test_open_close_and_context_manager(tmp_path):
-    path = tmp_path / "x.trcache"
-    path.write_bytes(cache_bytes(fixture_text("x86_frame.trace")))
-    with TraceDB.open(str(path)) as db:
+HOT_LINE = "eax=0x0,eip=0x401000\n" + "".join(
+    f"eip={0x401000 + 4 * (i % 8):#x},mw=0x2000:{i & 0xFF:02x}\n" for i in range(1, 40))
+"""40 steps whose instructions all lie in the 64-byte line 0x401000 (0x401030 never runs) and
+whose accesses all write 0x2000 (0x2030, in the same line, is never touched)."""
+
+
+def _cancelled_after(calls: int):
+    count = [0]
+
+    def cancelled() -> bool:
+        count[0] += 1
+        return count[0] > calls
+
+    return cancelled
+
+
+@pytest.mark.parametrize("search", [
+    lambda db, cancelled: db.next_execution(0x401030, -1, cancelled),
+    lambda db, cancelled: db.prev_execution(0x401030, db.step_count, cancelled),
+    lambda db, cancelled: db.next_access(0x2030, -1, READ_WRITE, 1, cancelled),
+    lambda db, cancelled: db.prev_access(0x2030, db.step_count, READ_WRITE, 1, cancelled),
+], ids=["next_execution", "prev_execution", "next_access", "prev_access"])
+def test_a_search_that_finds_nothing_can_be_cancelled(monkeypatch, search):
+    """A miss decodes every segment touching the line: the search polls cancelled() before each one."""
+    decoded = []
+    original = tracedb_module.decode_segment
+
+    def counting(*args, **kwargs):
+        decoded.append(args[1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tracedb_module, "decode_segment", counting)
+    db = open_text(HOT_LINE, segment_steps=4)
+    assert db.segment_count == 10
+    with pytest.raises(Cancelled):
+        search(db, _cancelled_after(3))
+    assert len(decoded) <= 3
+    decoded.clear()
+    fresh = open_text(HOT_LINE, segment_steps=4)
+    assert search(fresh, None) is None and len(decoded) == 10  # without cancelling: every segment
+
+
+def test_cancellable_searches_give_the_same_answers():
+    db = open_text(HOT_LINE, segment_steps=4)
+    never = lambda: False  # noqa: E731
+    for address in range(0x401000, 0x401040, 4):
+        for step in range(-1, db.step_count + 1):
+            assert db.next_execution(address, step, never) == db.next_execution(address, step)
+            assert db.prev_execution(address, step, never) == db.prev_execution(address, step)
+    for address in (0x2000, 0x2001, 0x2030):
+        for step in range(-1, db.step_count + 1):
+            assert db.next_access(address, step, WRITE, 1, never) == db.next_access(address, step, WRITE)
+            assert db.prev_access(address, step, READ_WRITE, 2, never) == db.prev_access(address, step, READ_WRITE, 2)
+    assert db.next_execution(0x401008, 5, never) == 10 and db.next_access(0x2000, 5, WRITE, 1, never) == 6
+
+
+def test_the_segment_cache_counts_the_tables_built_after_decoding():
+    probe = open_text(HOT_LINE, segment_steps=4)
+    data = probe._segment(0)
+    decoded = data.nbytes
+    data.pc_offsets(0x401000)
+    assert data.nbytes > decoded  # the program counter table is counted once it exists
+    grown = data.nbytes
+    probe._segment(1)
+    assert probe._cache_sizes[0] == grown and probe._cache_bytes == sum(probe._cache_sizes.values())
+    limit = 2 * decoded
+    db = open_text(HOT_LINE, segment_steps=4, cache_size=limit)
+    assert db.next_execution(0x401030, -1) is None  # decodes all 10 segments and builds their tables
+    assert db.next_execution(0x401004, 30) == 33
+    cached = list(db._cache.values())
+    assert sum(segment.nbytes for segment in cached) <= limit + max(segment.nbytes for segment in cached)
+    assert db._cache_bytes == sum(db._cache_sizes.values()) and set(db._cache_sizes) == set(db._cache)
+    db.close()
+    assert db._cache_sizes == {} and db._cache_bytes == 0
+
+
+def test_open_close_and_context_manager():
+    raw = cache_bytes(fixture_text("x86_frame.trace"))
+    with TraceDB.from_file(io.BytesIO(raw), owns=True) as db:
         assert db.step_count == 21
     assert db._owned is None
-    handle = io.BytesIO(path.read_bytes())
+    handle = io.BytesIO(raw)
     borrowed = TraceDB.from_file(handle)
     borrowed.close()
     assert not handle.closed
     owned = TraceDB.from_file(handle, owns=True)
     owned.close()
     assert handle.closed
-    (tmp_path / "bad.trcache").write_bytes(b"not a cache at all, sorry" * 4)
     with pytest.raises(CacheError):
-        TraceDB.open(str(tmp_path / "bad.trcache"))
+        TraceDB.from_file(io.BytesIO(b"not a cache at all, sorry" * 4))
+    assert not hasattr(TraceDB, "open")  # opening a file by name is trace_replay.files.open_cache
 
 
 # -- table of contents checks ------------------------------------------------------------------

@@ -11,12 +11,13 @@ Without disassembling, a call is recognised from what the trace shows it did:
 
 Stepping over a call goes to the first later step that runs the return address with
 the stack pointer back at its value before the call.  Stepping backwards over a return
-finds the call it returns from the same way, in reverse.
+finds the call it returns from the same way, in reverse.  Both searches take a
+``cancelled()`` callback, passed on to every trace query they make.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from .arch import LINK_CALLS
 from .parser import WRITE
@@ -68,7 +69,7 @@ def call_return(db: "TraceDB", step: int) -> Optional[tuple]:
     return None
 
 
-def step_over_forward(db: "TraceDB", step: int) -> int:
+def step_over_forward(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]] = None) -> int:
     """The step where the call at ``step`` has returned; the next step when ``step`` is not a call.
 
     The last step stays where it is; a call that does not return within the trace is
@@ -82,7 +83,7 @@ def step_over_forward(db: "TraceDB", step: int) -> int:
     target, sp = found
     candidate: Optional[int] = step
     for _ in range(MAX_CANDIDATES):
-        candidate = db.next_execution(target, candidate)  # type: ignore[arg-type]
+        candidate = db.next_execution(target, candidate, cancelled)  # type: ignore[arg-type]
         if candidate is None:
             break
         if _sp(db, candidate) == sp:
@@ -90,7 +91,7 @@ def step_over_forward(db: "TraceDB", step: int) -> int:
     return step + 1
 
 
-def return_from(db: "TraceDB", step: int) -> Optional[int]:
+def return_from(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
     """The step of the call that the instruction before ``step`` returned from, or None.
 
     The previous instruction must have jumped to ``pc(step)``, and a call recognised by
@@ -103,21 +104,34 @@ def return_from(db: "TraceDB", step: int) -> Optional[int]:
     if pc is None or previous_pc is None or sp is None or 0 < pc - previous_pc <= 15:
         return None
     if db.arch.call_convention == LINK_CALLS:
-        before = step
+        # The call sites 4 (and, for A32/Thumb, 2) bytes before the return address, merged
+        # latest first.  Each address is followed back past its last execution only once,
+        # and is dropped when it runs no earlier: no search that found nothing is repeated.
+        distances = (4,) if db.arch.name == "aarch64" else (4, 2)  # AArch64 calls are always 4 bytes
+        pending: dict = {}
+        for distance in distances:
+            if pc >= distance:
+                site = db.prev_execution(pc - distance, step, cancelled)
+                if site is not None:
+                    pending[distance] = site
         for _ in range(MAX_CANDIDATES):
-            sites = [db.prev_execution(pc - distance, before) for distance in (4, 2) if pc >= distance]
-            found = max((site for site in sites if site is not None), default=None)
-            if found is None:
+            if not pending:
                 return None
+            distance = max(pending, key=pending.__getitem__)
+            found = pending[distance]
             if call_return(db, found) == (pc, sp):
                 return found
-            before = found
+            following = db.prev_execution(pc - distance, found, cancelled)
+            if following is None:
+                del pending[distance]
+            else:
+                pending[distance] = following
         return None
     size = db.arch.pointer_size
     slot = (sp - size) & ((1 << (8 * size)) - 1)
     before = step - 1
     for _ in range(MAX_CANDIDATES):
-        candidate = db.prev_access(slot, before, WRITE, size)
+        candidate = db.prev_access(slot, before, WRITE, size, cancelled)
         if candidate is None:
             return None
         if call_return(db, candidate) == (pc, sp):
@@ -126,9 +140,9 @@ def return_from(db: "TraceDB", step: int) -> Optional[int]:
     return None
 
 
-def step_over_backward(db: "TraceDB", step: int) -> int:
+def step_over_backward(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]] = None) -> int:
     """The call that the previous instruction returned from; else the previous step."""
     if step <= 0:
         return 0
-    found = return_from(db, step)
+    found = return_from(db, step, cancelled)
     return found if found is not None else step - 1

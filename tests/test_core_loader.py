@@ -1,102 +1,78 @@
-"""Opening traces through their cache: reuse, staleness, corruption and the no-cache mode."""
+"""Whether a cache still fits its trace: fingerprint, modification time and architecture choice.
+
+These checks run on in-memory streams only; opening files by name is ``trace_replay.files``
+(``tests/test_files.py``).
+"""
 
 from __future__ import annotations
 
-import gzip
+import io
 
-import pytest
-
-from helpers import fixture_text
-from trace_replay.core.errors import Cancelled, ParseError
-from trace_replay.core.indexer import IndexOptions
-from trace_replay.core.loader import CACHE_SUFFIX, cache_matches, load_trace
+from helpers import cache_bytes, fixture_text, rewrite_toc
+from trace_replay.core.indexer import IndexOptions, index_trace
+from trace_replay.core.loader import CACHE_SUFFIX, cache_matches_source
+from trace_replay.core.source import TraceSource
 from trace_replay.core.tracedb import TraceDB
 
-
-@pytest.fixture
-def trace(tmp_path):
-    path = tmp_path / "run.trace"
-    path.write_text(fixture_text("x86_frame.trace"))
-    return path
+TEXT = fixture_text("x86_frame.trace")
 
 
-def test_first_load_builds_and_second_load_reuses(trace):
-    cache = str(trace) + CACHE_SUFFIX
-    db, reused = load_trace(str(trace), cache)
-    assert not reused and db.step_count == 21
-    db.close()
-    db, reused = load_trace(str(trace), cache)
-    assert reused and db.step_count == 21
-    db.close()
+def source_of(text: str, mtime_ns=None) -> TraceSource:
+    return TraceSource(io.BytesIO(text.encode("latin-1")), "run.trace", mtime_ns=mtime_ns)
 
 
-def test_a_changed_trace_is_indexed_again(trace):
-    cache = str(trace) + CACHE_SUFFIX
-    load_trace(str(trace), cache)[0].close()
-    trace.write_text(fixture_text("x86_frame.trace") + "eip=0x77001240\n")
-    db, reused = load_trace(str(trace), cache)
-    assert not reused and db.step_count == 22
-    db.close()
+def db_of(text: str, mtime_ns=None, **options) -> TraceDB:
+    sink = io.BytesIO()
+    with source_of(text, mtime_ns) as source:
+        index_trace(source, sink, IndexOptions(**options))
+    return TraceDB.from_file(sink, owns=True)
 
 
-def test_a_different_architecture_choice_is_indexed_again(trace):
-    cache = str(trace) + CACHE_SUFFIX
-    load_trace(str(trace), cache)[0].close()
-    db, reused = load_trace(str(trace), cache, IndexOptions(architecture="x86"))
-    assert not reused and db.forced_architecture == "x86"
-    db.close()
-    db, reused = load_trace(str(trace), cache, IndexOptions(architecture="x86"))
-    assert reused
-    db.close()
+def test_the_cache_suffix():
+    assert CACHE_SUFFIX == ".trcache"
 
 
-def test_a_corrupt_cache_is_replaced(trace):
-    cache = trace.parent / ("run.trace" + CACHE_SUFFIX)
-    cache.write_bytes(b"garbage" * 10)
-    db, reused = load_trace(str(trace), str(cache))
-    assert not reused and db.step_count == 21
-    db.close()
+def test_the_same_trace_matches():
+    with db_of(TEXT, 1234) as db, source_of(TEXT, 1234) as source:
+        assert db.source_mtime == 1234
+        assert cache_matches_source(db, source)
+        assert cache_matches_source(db, source, IndexOptions())
+    with db_of(TEXT) as db, source_of(TEXT) as source:  # neither knows a modification time
+        assert cache_matches_source(db, source)
 
 
-def test_without_a_cache_file(trace, tmp_path):
-    db, reused = load_trace(str(trace))
-    assert not reused and db.step_count == 21
-    db.close()
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["run.trace"]
+def test_another_modification_time_does_not_match():
+    with db_of(TEXT, 1234) as db:
+        with source_of(TEXT, 1235) as source:
+            assert not cache_matches_source(db, source)
+        with source_of(TEXT) as source:
+            assert not cache_matches_source(db, source)
 
 
-def test_failures_propagate(tmp_path, trace):
-    bad = tmp_path / "bad.trace"
-    bad.write_text("nothing here\n")
-    with pytest.raises(ParseError):
-        load_trace(str(bad))
-    with pytest.raises(ParseError):
-        load_trace(str(bad), str(bad) + CACHE_SUFFIX)
-    with pytest.raises(OSError):
-        load_trace(str(tmp_path / "missing.trace"))
-    from trace_replay.core import indexer
-
-    original = indexer.PROGRESS_LINES
-    indexer.PROGRESS_LINES = 1
-    try:
-        with pytest.raises(Cancelled):
-            load_trace(str(trace), None, None, None, lambda: True)
-    finally:
-        indexer.PROGRESS_LINES = original
+def test_changed_content_does_not_match():
+    with db_of(TEXT, 1234) as db:
+        with source_of(TEXT + "eip=0x77001240\n", 1234) as longer:
+            assert not cache_matches_source(db, longer)
+        same_size = TEXT.replace("eax=0x3e8", "eax=0x3e9", 1)
+        assert len(same_size) == len(TEXT) and same_size != TEXT
+        with source_of(same_size, 1234) as edited:  # within a sampled region: the fingerprint differs
+            assert not cache_matches_source(db, edited)
 
 
-def test_gzip_traces_load(tmp_path):
-    path = tmp_path / "run.trace.gz"
-    path.write_bytes(gzip.compress(fixture_text("arm_thumb.trace").encode()))
-    db, _ = load_trace(str(path), str(path) + CACHE_SUFFIX)
-    assert db.arch.name == "arm" and db.step_count == 9
-    db.close()
+def test_another_architecture_choice_does_not_match():
+    with db_of(TEXT, 1, architecture="x86") as forced, source_of(TEXT, 1) as source:
+        assert forced.forced_architecture == "x86"
+        assert cache_matches_source(forced, source, IndexOptions(architecture="x86"))
+        assert not cache_matches_source(forced, source)
+        assert not cache_matches_source(forced, source, IndexOptions(architecture="arm"))
+    with db_of(TEXT, 1) as detected, source_of(TEXT, 1) as source:
+        assert not cache_matches_source(detected, source, IndexOptions(architecture="x86"))
 
 
-def test_cache_matches(trace, tmp_path):
-    cache = str(trace) + CACHE_SUFFIX
-    load_trace(str(trace), cache)[0].close()
-    with TraceDB.open(cache) as db:
-        assert cache_matches(db, str(trace))
-        assert not cache_matches(db, str(trace), IndexOptions(architecture="arm"))
-        assert not cache_matches(db, str(tmp_path / "missing"))
+def test_a_cache_without_the_modification_time_never_matches_a_file_on_disk():
+    raw = cache_bytes(TEXT)
+    old = TraceDB.from_file(io.BytesIO(rewrite_toc(raw, lambda toc: toc["source"].pop("mtime_ns"))))
+    assert old.source_mtime is None
+    with source_of(TEXT, 99) as on_disk:
+        assert not cache_matches_source(old, on_disk)
+    old.close()

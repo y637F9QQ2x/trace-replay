@@ -19,7 +19,7 @@ from .model import Access, RegisterState
 from .parser import READ, READ_WRITE, WRITE, kind_name
 from .rebase import AddressMap, SlideGuess, infer_slide
 from .textfmt import format_address, format_count, format_value, plural, printable
-from .tracedb import MAX_MEMORY_WINDOW, TraceDB
+from .tracedb import MAX_MEMORY_WINDOW, MEMORY_SCAN_SEGMENTS, TraceDB
 
 __all__ = (
     "CHANGE_BOOKMARKS",
@@ -130,6 +130,8 @@ class TraceSession:
         self._listeners: list = []
         self.listener_errors: list = []
         """Errors of listeners that were unsubscribed because they raised."""
+        self.search_running = False
+        """Set by the user interface while a navigation search for this trace runs in the background."""
         self._segment_mapped: Optional[bytearray] = None
         self._layers: dict = {}
 
@@ -165,11 +167,11 @@ class TraceSession:
         self._notify(CHANGE_MAPPING)
 
     def guess_slide(self, verify: Optional[Callable[[int, int], bool]] = None, ranges: Optional[tuple] = None,
-                    samples: int = 16) -> SlideGuess:
+                    samples: int = 16, cancelled: Optional[Callable[[], bool]] = None) -> SlideGuess:
         """Infer the slide onto ``ranges`` (default: the mapping's ranges); see :func:`~.rebase.infer_slide`."""
         _, lengths = self.db.sample(samples)
         target = self.address_map.ranges if ranges is None else ranges
-        return infer_slide(self.db.executed_pages(), target, lengths, verify)
+        return infer_slide(self.db.executed_pages(), target, lengths, verify, cancelled=cancelled)
 
     def to_view(self, address: Optional[int]) -> Optional[int]:
         return self.address_map.to_view(address)
@@ -203,10 +205,10 @@ class TraceSession:
         return self.seek(self.step - max(1, count))
 
     def step_over_forward(self) -> int:
-        return self.seek(calls.step_over_forward(self.db, self.step))
+        return self.seek(self.find_step_over(True))
 
     def step_over_backward(self) -> int:
-        return self.seek(calls.step_over_backward(self.db, self.step))
+        return self.seek(self.find_step_over(False))
 
     def first(self) -> int:
         return self.seek(0)
@@ -219,18 +221,38 @@ class TraceSession:
             return None
         return self.seek(found)
 
-    def go_to_execution(self, view_address: int, forward: bool) -> Optional[int]:
-        """The next (or previous) time the binary's instruction at ``view_address`` runs; None if never."""
+    # The find_* methods search without moving, so the user interface can run them in a
+    # background task (``cancelled()`` is polled before each segment is decoded) and seek
+    # to the result on the main thread.
+
+    def find_step_over(self, forward: bool, cancelled: Optional[Callable[[], bool]] = None) -> int:
+        """The step :meth:`step_over_forward` (or :meth:`step_over_backward`) goes to; the session does not move."""
+        if forward:
+            return calls.step_over_forward(self.db, self.step, cancelled)
+        return calls.step_over_backward(self.db, self.step, cancelled)
+
+    def find_execution(self, view_address: int, forward: bool,
+                       cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
+        """The step :meth:`go_to_execution` goes to (None if never); the session does not move."""
         address = self.to_trace(view_address)
         if forward:
-            return self._go(self.db.next_execution(address, self.step))
-        return self._go(self.db.prev_execution(address, self.step))
+            return self.db.next_execution(address, self.step, cancelled)
+        return self.db.prev_execution(address, self.step, cancelled)
+
+    def find_access(self, address: int, forward: bool, kinds: int = READ_WRITE, length: int = 1,
+                    cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
+        """The step :meth:`go_to_access` goes to (None if never); the session does not move."""
+        if forward:
+            return self.db.next_access(address, self.step, kinds, length, cancelled)
+        return self.db.prev_access(address, self.step, kinds, length, cancelled)
+
+    def go_to_execution(self, view_address: int, forward: bool) -> Optional[int]:
+        """The next (or previous) time the binary's instruction at ``view_address`` runs; None if never."""
+        return self._go(self.find_execution(view_address, forward))
 
     def go_to_access(self, address: int, forward: bool, kinds: int = READ_WRITE, length: int = 1) -> Optional[int]:
         """The next (or previous) instruction that reads/writes ``length`` bytes at the trace address ``address``."""
-        if forward:
-            return self._go(self.db.next_access(address, self.step, kinds, length))
-        return self._go(self.db.prev_access(address, self.step, kinds, length))
+        return self._go(self.find_access(address, forward, kinds, length))
 
     def next_mapped(self, forward: bool = True) -> Optional[int]:
         """The next (or previous) step whose instruction lies in the binary (skipping library code)."""
@@ -310,17 +332,20 @@ class TraceSession:
             rows.append(RegisterRow(name, format_value(value, digits), value, state.is_changed(index), role))
         return rows
 
-    def memory_rows(self, address: int, rows: int = 16, width: int = HEX_WIDTH) -> list:
+    def memory_rows(self, address: int, rows: int = 16, width: int = HEX_WIDTH,
+                    budget: int = MEMORY_SCAN_SEGMENTS) -> list:
         """Hex rows of ``rows`` x ``width`` bytes starting at ``address`` (rounded down to ``width``).
 
-        An address outside the 64-bit address space is moved to its nearest end.
+        An address outside the 64-bit address space is moved to its nearest end.  At most
+        ``budget`` segments are searched back (and ahead) for each byte's accesses; see
+        :meth:`~.tracedb.TraceDB.memory`.
         """
         width = max(1, min(int(width), 64))
         rows = max(1, min(int(rows), MAX_MEMORY_WINDOW // width))
         address = min(max(int(address), 0), (1 << 64) - 1)
         start = address - address % width
         length = min(rows * width, (1 << 64) - start)
-        snapshot = self.db.memory(self.step, start, length)
+        snapshot = self.db.memory(self.step, start, length, budget=budget)
         watch_low, watch_high = (self.watch[0], self.watch[0] + self.watch[1]) if self.watch else (0, 0)
         result = []
         for row in range(0, length, width):

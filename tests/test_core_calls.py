@@ -7,7 +7,42 @@ import pytest
 import tracegen
 from helpers import open_fixture, open_text
 from trace_replay.core import calls
-from trace_replay.core.calls import call_return, return_from, step_over_backward, step_over_forward
+from trace_replay.core.arch import LINK_CALLS
+from trace_replay.core.calls import MAX_CANDIDATES, call_return, return_from, step_over_backward, step_over_forward
+from trace_replay.core.errors import Cancelled
+from trace_replay.core.parser import WRITE
+
+
+def old_return_from(db, step):
+    """The search :func:`return_from` used before 1.0.1, kept as the reference for its results."""
+    if not 1 <= step < db.step_count:
+        return None
+    pc, previous_pc = db.pc(step), db.pc(step - 1)
+    sp = db.registers(step).values[db.sp_index] if db.sp_index >= 0 else None
+    if pc is None or previous_pc is None or sp is None or 0 < pc - previous_pc <= 15:
+        return None
+    if db.arch.call_convention == LINK_CALLS:
+        before = step
+        for _ in range(MAX_CANDIDATES):
+            sites = [db.prev_execution(pc - distance, before) for distance in (4, 2) if pc >= distance]
+            found = max((site for site in sites if site is not None), default=None)
+            if found is None:
+                return None
+            if call_return(db, found) == (pc, sp):
+                return found
+            before = found
+        return None
+    size = db.arch.pointer_size
+    slot = (sp - size) & ((1 << (8 * size)) - 1)
+    before = step - 1
+    for _ in range(MAX_CANDIDATES):
+        candidate = db.prev_access(slot, before, WRITE, size)
+        if candidate is None:
+            return None
+        if call_return(db, candidate) == (pc, sp):
+            return candidate
+        before = candidate
+    return None
 
 
 def test_x86_call_and_return():
@@ -108,6 +143,94 @@ def test_link_call_site_mismatch_keeps_searching():
     db = open_text(text)
     assert call_return(db, 2) == (0x400510, 0x100)
     assert return_from(db, 4) == 2
+
+
+@pytest.mark.parametrize("name, segment_steps", [("x86_frame.trace", 4), ("x64_wtf.trace", 2),
+                                                 ("arm_thumb.trace", 3), ("aarch64_frida.trace", 2)])
+def test_the_return_search_gives_the_old_results_at_every_step(name, segment_steps):
+    db = open_fixture(name, segment_steps=segment_steps)
+    for step in range(db.step_count + 1):
+        assert return_from(db, step) == old_return_from(db, step), step
+
+
+@pytest.mark.parametrize("arch", ["arm", "aarch64"])
+def test_the_link_return_search_gives_the_old_results_on_generated_traces(arch):
+    generated = tracegen.generate(arch, 1500, 13, call_share=0.08)
+    db = open_text(generated.text, segment_steps=32)
+    for step in range(db.step_count):
+        assert return_from(db, step) == old_return_from(db, step), step
+
+
+def aarch64_loop_trace(iterations: int = 300) -> str:
+    """A loop whose head 0x400100 is a branch target: 0x4000fc runs before it every time but is not a call.
+
+    The last line returns to 0x400100 from a function, with a stack pointer no execution of
+    0x4000fc had, so Step Over Backward finds no call.
+    """
+    lines = ["x0=0x0,sp=0x7ffff000,lr=0x0,pc=0x4000fc"]
+    for index in range(iterations):
+        lines += [f"x0={index:#x},pc=0x400100", "pc=0x400104", "pc=0x400108", "pc=0x4000fc"]
+    lines += ["sp=0x7fffe000,pc=0x400500", "pc=0x400100"]
+    return "\n".join(lines) + "\n"
+
+
+def test_aarch64_step_over_backward_never_searches_for_two_byte_calls(monkeypatch):
+    db = open_text(aarch64_loop_trace(), segment_steps=16)
+    assert db.arch.name == "aarch64"
+    last = db.step_count - 1
+    assert db.pc(last) == 0x400100 and db.pc(last - 1) == 0x400500
+    queries = []
+    original = db.prev_execution
+
+    def counting(address, step, cancelled=None):
+        found = original(address, step, cancelled)
+        queries.append((address, step, found))
+        return found
+
+    monkeypatch.setattr(db, "prev_execution", counting)
+    assert step_over_backward(db, last) == last - 1
+    assert queries and all(address == 0x400100 - 4 for address, _, _ in queries)  # never pc - 2
+    misses = [query for query in queries if query[2] is None]
+    assert len(misses) <= 1  # each address is followed back past its first execution once
+    assert len(queries) == 301 + 1  # every execution of the site once, then one search that finds nothing
+
+
+def test_link_return_search_misses_each_address_once(monkeypatch):
+    """ARM (A32/Thumb) still looks 2 and 4 bytes back, but an address that runs no earlier is dropped."""
+    lines = ["r0=0x0,sp=0x1000,lr=0x0,pc=0x10ffc"]
+    for index in range(50):  # Thumb code: 0x10ffc and 0x10ffe both run before 0x11000, neither is a call
+        lines += ["pc=0x10ffe", "pc=0x11000", f"r0={index:#x},pc=0x10ffc"]
+    lines += ["pc=0x12000", "pc=0x11000"]  # a jump back to 0x11000 that no call explains
+    db = open_text("\n".join(lines) + "\n", segment_steps=8)
+    assert db.arch.name == "arm"
+    queries = []
+    original = db.prev_execution
+
+    def counting(address, step, cancelled=None):
+        found = original(address, step, cancelled)
+        queries.append((address, found))
+        return found
+
+    monkeypatch.setattr(db, "prev_execution", counting)
+    step = db.step_count - 1
+    assert return_from(db, step) is None
+    for address in (0x11000 - 4, 0x11000 - 2):
+        assert sum(1 for queried, found in queries if queried == address and found is None) <= 1
+        assert sum(1 for queried, found in queries if queried == address and found is not None) == 51 - (address & 2) // 2
+    monkeypatch.undo()
+    assert old_return_from(db, step) is None
+
+
+def test_call_searches_can_be_cancelled():
+    db = open_text(aarch64_loop_trace(), segment_steps=4)
+    with pytest.raises(Cancelled):
+        step_over_backward(db, db.step_count - 1, lambda: True)
+    x86 = open_fixture("x86_frame.trace", segment_steps=4)
+    with pytest.raises(Cancelled):
+        step_over_forward(x86, 6, lambda: True)
+    with pytest.raises(Cancelled):
+        return_from(x86, 13, lambda: True)
+    assert step_over_forward(x86, 6, lambda: False) == 13 and step_over_backward(x86, 13, lambda: False) == 6
 
 
 @pytest.mark.parametrize("arch", ["x86", "x86_64", "arm", "aarch64"])

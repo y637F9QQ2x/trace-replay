@@ -38,6 +38,7 @@ from .store import U32, U64, U8, array_from_le, array_to_le
 __all__ = (
     "ACCESS_ITEM_BYTES",
     "LINE_SHIFT",
+    "MAX_SEGMENT_BLOB_BYTES",
     "PAGE_SHIFT",
     "SNAPSHOT_INTERVAL",
     "SegmentBuilder",
@@ -57,6 +58,10 @@ SNAPSHOT_INTERVAL = 64
 """A decoded segment keeps the register state of every 64th step, so a state lookup replays at most 63 steps."""
 ACCESS_ITEM_BYTES = 4 + 1 + 8 + 4
 """Encoded bytes of one memory access besides its data (step offset, kind, address, length)."""
+MAX_SEGMENT_BLOB_BYTES = 256 << 20
+"""The largest encoded segment a cache may hold.  The indexer stays below it (at most 64 MiB
+of segment data plus the access records of one 64 MiB line, about 208 MiB), and a reader
+refuses a larger recorded size before inflating anything."""
 
 
 def line_mask(first_line: int, last_line: int, page: int) -> int:
@@ -186,6 +191,7 @@ class SegmentData:
         self.nbytes = (
             len(pcs) * 24 + len(values) * 8 + len(astep) * 25 + len(data) + 256
         )
+        """Approximate memory held; it grows when a lookup table is first built."""
         self._snapshots: Optional[list] = None
         self._pc_offsets: Optional[dict] = None
         self._page_accesses: Optional[dict] = None
@@ -217,6 +223,7 @@ class SegmentData:
                 if index % SNAPSHOT_INTERVAL == 0:
                     snapshots.append((tuple(values), state))
             self._snapshots = snapshots
+            self.nbytes += len(snapshots) * (56 + 36 * len(checkpoint))
         base = offset // SNAPSHOT_INTERVAL
         snapshot_values, state = self._snapshots[base]
         values = list(snapshot_values)
@@ -238,6 +245,7 @@ class SegmentData:
                 else:
                     found.append(offset)
             self._pc_offsets = table
+            self.nbytes += 72 * self.count + 100 * len(table)
         return self._pc_offsets.get(pc, [])
 
     # -- memory accesses --------------------------------------------------------
@@ -254,16 +262,19 @@ class SegmentData:
         """Indices (ascending) of the accesses that touch ``page``."""
         if self._page_accesses is None:
             table: dict = {}
+            entries = 0
             for index in range(len(self.astep)):
                 address = self.aaddr[index]
                 last = address + self.alen[index] - 1
                 for touched in range(address >> PAGE_SHIFT, (last >> PAGE_SHIFT) + 1):
+                    entries += 1
                     found = table.get(touched)
                     if found is None:
                         table[touched] = [index]
                     else:
                         found.append(index)
             self._page_accesses = table
+            self.nbytes += 100 * len(table) + 8 * entries
         return self._page_accesses.get(page, [])
 
 

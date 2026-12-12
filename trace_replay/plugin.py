@@ -5,8 +5,11 @@ trace has not changed), maps it onto the open binary (inferring the load slide, 
 using the one saved in the database) and opens it in the Tenet Trace sidebar.  The
 navigation commands work on the loaded trace from the command palette or a key
 binding, and the sidebar offers the same actions with a timeline, the registers and a
-memory view.  Expected failures are shown in a message box; unexpected ones are logged
-with a traceback.  No exception escapes into Binary Ninja.
+memory view.  Searches that may decode many segments (next/previous execution or
+access, step over, inferring the base) run in cancellable background tasks, and the
+trace moves to their result on the main thread.  Expected failures are shown in a
+message box; unexpected ones are logged with a traceback.  No exception escapes into
+Binary Ninja.
 """
 
 from __future__ import annotations
@@ -22,12 +25,13 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.errors import Cancelled, TraceReplayError
 from .core.indexer import IndexOptions
-from .core.loader import load_trace
 from .core.parser import READ, READ_WRITE, WRITE
 from .core.rebase import AddressMap
 from .core.session import TraceSession
 from .core.source import basename
 from .core.textfmt import format_address, format_count, plural
+from .core.tracedb import MAX_MEMORY_WINDOW
+from .files import load_trace
 
 __all__ = ["COMMANDS", "SETTINGS", "register"]
 
@@ -286,9 +290,22 @@ class LoadTask(bn.BackgroundTaskThread):
         message = f"loaded {basename(self.trace_path)}: " + "; ".join(notes)
 
         def attach() -> None:
-            adapter.CONTROLLER.attach(self.bv, session)
-            adapter.remember_trace(self.bv, session)
-            _report(message)
+            # Runs on the main thread, possibly after the file was closed: the trace is then
+            # dropped (closing its cache file) instead of keeping the closed view alive.
+            try:
+                if adapter.CONTROLLER.is_closed(self.bv):
+                    session.close()
+                    return
+                adapter.CONTROLLER.attach(self.bv, session)
+                adapter.remember_trace(self.bv, session)
+                _report(message)
+            except Exception:
+                adapter.log_error(f"attaching the trace failed:\n{traceback.format_exc()}")
+                if adapter.CONTROLLER.session(self.bv) is not session:
+                    try:
+                        session.close()
+                    except Exception:
+                        adapter.log_error(f"closing the trace failed:\n{traceback.format_exc()}")
 
         bn.execute_on_main_thread(attach)
 
@@ -299,6 +316,125 @@ def start_loading(bv: Any, trace_path: str) -> LoadTask:
     task = LoadTask(bv, trace_path, cache_path, _index_options(), _setting_bool(SETTING_REBASE, True))
     task.start()
     return task
+
+
+# ---------------------------------------------------------------- searches
+
+
+class SearchTask(bn.BackgroundTaskThread):
+    """A navigation search (next/previous execution or access, step over) in a cancellable background task.
+
+    ``find(cancelled)`` runs in the worker and returns a step or None.  The trace moves to
+    the result on the main thread, and only while the trace is still the view's and still
+    at the step the search started from (otherwise the result is stale and dropped).  A
+    miss is reported with ``miss``: through ``report(text)`` on the main thread when
+    given (the sidebar's status line), else in a message box.  A cancelled search ends
+    silently.
+    """
+
+    def __init__(self, bv: Any, session: TraceSession, title: str, find: Callable[[Callable[[], bool]], Optional[int]],
+                 miss: str = "", report: Optional[Callable[[str], Any]] = None) -> None:
+        super().__init__(f"{TITLE}: {title} (searching the trace)", True)
+        self.bv = bv
+        self.session = session
+        self.title = title
+        self.find = find
+        self.miss = miss
+        self.report = report
+        self.start_step = session.step
+        self.found: Optional[int] = None
+        self.missed = False
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def run(self) -> None:
+        try:
+            self.found = _guarded(self.title, self._search)
+        finally:
+            try:
+                bn.execute_on_main_thread(self._apply)
+            finally:
+                self.finish()
+
+    def _search(self) -> Optional[int]:
+        found = self.find(self._is_cancelled)
+        if found is None and self.miss:
+            if self.report is None:
+                raise ActionError(self.miss)
+            self.missed = True
+        return found
+
+    def _apply(self) -> None:
+        """On the main thread: allow the next search, then move to the result unless it is stale."""
+        self.session.search_running = False
+        if self.found is None and not self.missed:
+            return
+        if adapter.CONTROLLER.session(self.bv) is not self.session or self.session.step != self.start_step:
+            adapter.log_info(f"{self.title}: the trace moved while the search ran; its result was dropped")
+            return
+        if self.found is not None:
+            _guarded(self.title, self.session.seek, self.found)
+        elif self.report is not None:
+            _guarded(self.title, self.report, self.miss)
+
+
+def _start_search(bv: Any, title: str, find: Callable[[Callable[[], bool]], Optional[int]], miss: str = "",
+                  report: Optional[Callable[[str], Any]] = None) -> SearchTask:
+    """Start a :class:`SearchTask` for the trace of ``bv`` (one at a time per trace)."""
+    session = _session(bv)
+    if session.search_running:
+        raise ActionError("a search of this trace is still running; wait for it or cancel it in the status bar")
+    task = SearchTask(bv, session, title, find, miss, report)
+    session.search_running = True
+    try:
+        task.start()
+    except BaseException:
+        session.search_running = False
+        raise
+    return task
+
+
+def search_for_sidebar(bv: Any, title: str, find: Callable[[Callable[[], bool]], Optional[int]], miss: str = "",
+                       report: Optional[Callable[[str], Any]] = None) -> Optional[SearchTask]:
+    """The sidebar's Run, Access and Over buttons: the commands' background search, with misses sent to ``report``."""
+    session = adapter.CONTROLLER.session(bv)
+    if session is not None and session.search_running:
+        if report is not None:
+            report("A search of this trace is still running: wait for it, or cancel it in the status bar.")
+        return None
+    return _start_search(bv, title, find, miss, report)
+
+
+class InferBaseTask(bn.BackgroundTaskThread):
+    """Infer the trace base in a cancellable background task; the mapping changes on the main thread."""
+
+    def __init__(self, bv: Any, session: TraceSession) -> None:
+        super().__init__(f"{TITLE}: inferring the trace base", True)
+        self.bv = bv
+        self.session = session
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def run(self) -> None:
+        try:
+            _guarded("Infer Trace Base", self._infer)
+        finally:
+            self.finish()
+
+    def _infer(self) -> None:
+        mapping, guess = adapter.guess_mapping(self.bv, self.session, self._is_cancelled)
+        if not guess.confident:
+            raise ActionError(f"no load address fits the binary well enough ({guess.describe()}); use Set Trace Base...")
+
+        def apply() -> None:
+            if adapter.CONTROLLER.session(self.bv) is not self.session:
+                return  # the trace was closed or replaced meanwhile
+            self.session.set_address_map(mapping)
+            _report(f"{mapping.describe()} ({guess.describe()})")
+
+        bn.execute_on_main_thread(functools.partial(_guarded, "Infer Trace Base", apply))
 
 
 # ---------------------------------------------------------------- commands
@@ -318,6 +454,20 @@ def reload_trace_command(bv: Any) -> None:
     path = adapter.last_trace_path(bv)
     if path is None:
         raise ActionError("this database has no trace to reload")
+    # The path comes from the database, which may come from someone else: a network path
+    # (\\host\share, //host/share) or a device path (\\?\, \\.\) is never opened from it, and
+    # any other path is opened only once the user has seen it.
+    if path.replace("/", "\\").startswith("\\\\"):
+        raise ActionError("the saved trace path is a network or device path; open it with Load Trace... instead")
+    if _ui_enabled():
+        answer = bn.show_message_box(
+            f"{TITLE}: Reload Last Trace",
+            f"Load the trace this database used last time?\n\n{path}",
+            bn.MessageBoxButtonSet.YesNoButtonSet,
+            bn.MessageBoxIcon.QuestionIcon,
+        )
+        if answer != bn.MessageBoxButtonResult.YesButton:
+            raise _Dismissed()
     start_loading(bv, path)
 
 
@@ -356,10 +506,22 @@ def _stepper(title: str, move: Callable[[TraceSession], Any]) -> Callable[[Any],
     return run
 
 
+def _step_over(forward: bool) -> Callable[[Any], None]:
+    title = "Step Over" if forward else "Step Over Backward"
+
+    @_command(title)
+    def run(bv: Any) -> None:
+        session = _session(bv)
+        _start_search(bv, title, lambda cancelled: session.find_step_over(forward, cancelled))
+
+    run.__name__ = title.lower().replace(" ", "_")
+    return run
+
+
 step_forward_command = _stepper("Step Forward", lambda session: session.step_forward())
 step_backward_command = _stepper("Step Backward", lambda session: session.step_backward())
-step_over_forward_command = _stepper("Step Over", lambda session: session.step_over_forward())
-step_over_backward_command = _stepper("Step Over Backward", lambda session: session.step_over_backward())
+step_over_forward_command = _step_over(True)
+step_over_backward_command = _step_over(False)
 
 
 @_command("Skip to Binary Code")
@@ -375,9 +537,9 @@ def _execution(forward: bool) -> Callable[[Any, int], None]:
     def run(bv: Any, address: int) -> None:
         session = _session(bv)
         session.set_focus(address)
-        if session.go_to_execution(address, forward) is None:
-            where = "after" if forward else "before"
-            raise ActionError(f"the instruction at {format_address(address)} does not run {where} this step")
+        where = "after" if forward else "before"
+        _start_search(bv, title, lambda cancelled: session.find_execution(address, forward, cancelled),
+                      f"the instruction at {format_address(address)} does not run {where} this step")
 
     return run
 
@@ -394,17 +556,18 @@ def _access(forward: bool) -> Callable[[Any, int], None]:
         session = _session(bv)
         default = session.watch[0] if session.watch else session.to_trace(address)
         address_field = bn.TextLineField("Trace address (an expression or a number):", format_address(default))
-        length_field = bn.IntegerField("Bytes:", session.watch[1] if session.watch else 1)
+        length_field = bn.IntegerField(f"Bytes (1 to {MAX_MEMORY_WINDOW}):", session.watch[1] if session.watch else 1)
         kind_field = bn.ChoiceField("Access:", list(KIND_CHOICES), 0)
         if not bn.get_form_input([address_field, length_field, kind_field], f"{TITLE}: {title}"):
             raise _Dismissed()
         target = adapter.parse_address(bv, _text(address_field.result), address, session)
-        length = max(1, min(int(length_field.result or 1), 1 << 20))
+        # the watched range (timeline markers, the sidebar's Access buttons) holds at most this many bytes
+        length = max(1, min(int(length_field.result or 1), MAX_MEMORY_WINDOW))
         kind = KIND_VALUES[kind_field.result if kind_field.result in (0, 1, 2) else 0]
         session.set_watch(target, length)
-        if session.go_to_access(target, forward, kind, length) is None:
-            where = "after" if forward else "before"
-            raise ActionError(f"no {KIND_CHOICES[KIND_VALUES.index(kind)].lower()} of {format_address(target)} {where} this step")
+        where = "after" if forward else "before"
+        _start_search(bv, title, lambda cancelled: session.find_access(target, forward, kind, length, cancelled),
+                      f"no {KIND_CHOICES[KIND_VALUES.index(kind)].lower()} of {format_address(target)} {where} this step")
 
     return run
 
@@ -429,12 +592,7 @@ def set_base_command(bv: Any) -> None:
 
 @_command("Infer Trace Base")
 def infer_base_command(bv: Any) -> None:
-    session = _session(bv)
-    mapping, guess = adapter.guess_mapping(bv, session)
-    if not guess.confident:
-        raise ActionError(f"no load address fits the binary well enough ({guess.describe()}); use Set Trace Base...")
-    session.set_address_map(mapping)
-    _report(f"{mapping.describe()} ({guess.describe()})")
+    InferBaseTask(bv, _session(bv)).start()
 
 
 @_command("Toggle Bookmark")
@@ -535,7 +693,7 @@ def _install_sidebar() -> bool:
     except Exception:
         adapter.log_warn(f"the Tenet Trace sidebar is not available:\n{traceback.format_exc()}")
         return False
-    _SIDEBAR = sidebar.install(adapter.CONTROLLER, load_trace_command)
+    _SIDEBAR = sidebar.install(adapter.CONTROLLER, load_trace_command, search_for_sidebar)
     return _SIDEBAR
 
 
