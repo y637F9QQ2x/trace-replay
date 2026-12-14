@@ -511,3 +511,59 @@ def test_cursor_moves_only_redraw_the_timeline(widget, controller, view):
     widget.notifyOffsetChanged(0x401018)
     assert session.focus == 0x401018
     assert widget.timeline.updates == before + 1 and widget.status.text() == "marker"
+
+
+def test_a_horizontal_wheel_does_not_step(widget, controller, view):
+    from PySide6.QtCore import QPoint
+
+    session = attach(controller, view)
+    session.seek(5)
+
+    class Wheel:
+        def angleDelta(self):  # noqa: N802
+            return QPoint(120, 0)  # sideways: no vertical delta
+
+    widget.timeline.wheelEvent(Wheel())
+    assert session.step == 5
+
+
+def test_leaving_a_clamped_step_box_does_not_seek(sidebar, widget):
+    """A trace past 2**31 steps: the box shows the clamped step, and leaving it must not jump there."""
+
+    class HugeTrace:
+        step = 3_000_000_000
+
+        def __init__(self):
+            self.seeks = []
+
+        def seek(self, step):
+            self.seeks.append(step)
+
+    huge = HugeTrace()
+    widget.session = huge
+    widget.step_box.setRange(0, sidebar.STEP_BOX_MAX)
+    widget.step_box.setValue(sidebar.STEP_BOX_MAX)
+    widget.step_box.editingFinished.emit()  # also emitted when the box only loses the focus
+    assert huge.seeks == []
+    widget.step_box.setValue(5)
+    widget.step_box.editingFinished.emit()
+    assert huge.seeks == [5]
+    widget.session = None
+
+
+def test_a_failing_redraw_on_a_view_change_or_creation_stays_in_the_sidebar(bn, sidebar, widget, controller, view,
+                                                                             monkeypatch):
+    """A damaged cache makes the redraw raise: it must show in the status line, not escape into Qt."""
+    import binaryninjaui
+
+    session = attach(controller, view)
+
+    def damaged():
+        raise RuntimeError("the cache cannot be read")
+
+    monkeypatch.setattr(session, "status", damaged)
+    widget.notifyViewChanged(binaryninjaui.ViewFrame(view))
+    assert widget.status.text() == "Failed: the cache cannot be read"
+    created = binaryninjaui.Sidebar.types[-1].createWidget(None, view)
+    assert created.session is session and created.status.text() == "Failed: the cache cannot be read"
+    assert bn.logged("error", "the sidebar action failed")

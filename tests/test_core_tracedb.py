@@ -326,6 +326,20 @@ def test_open_close_and_context_manager():
     assert not hasattr(TraceDB, "open")  # opening a file by name is trace_replay.files.open_cache
 
 
+def test_closing_during_a_search_cancels_it_instead_of_failing():
+    """Close Trace while a background search runs: the search ends as cancelled, not with a cache error."""
+    db = TraceDB.from_file(io.BytesIO(cache_bytes(HOT_LINE, segment_steps=4)), owns=True)
+
+    def close_meanwhile():
+        db.close()  # what the main thread does while the worker searches
+        return False
+
+    with pytest.raises(Cancelled):
+        db.next_execution(0x401030, -1, close_meanwhile)
+    with pytest.raises(Cancelled):
+        db.registers(5)
+
+
 # -- table of contents checks ------------------------------------------------------------------
 
 

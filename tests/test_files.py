@@ -256,6 +256,42 @@ def test_build_cache_file_is_the_only_caller_of_the_deletion_helper():
     assert callers == {"build_cache_file"}
 
 
+def test_the_delete_on_close_opener_is_only_used_on_the_partial_file_mkstemp_created():
+    """build_cache_file is its only user, as the opener of the very path its mkstemp call returned."""
+    tree = ast.parse(inspect.getsource(files))
+    users = {}
+    for function in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.Name) and node.id == "_open_deleted_on_close":
+                users.setdefault(function.name, []).append(node)
+    assert set(users) == {"build_cache_file"} and len(users["build_cache_file"]) == 1
+    (builder,) = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                  and node.name == "build_cache_file"]
+    opens = [node for node in ast.walk(builder) if isinstance(node, ast.Call)
+             and any(isinstance(keyword.value, ast.Name) and keyword.value.id == "_open_deleted_on_close"
+                     for keyword in node.keywords)]
+    assert len(opens) == 1
+    (call,) = opens
+    assert isinstance(call.func, ast.Name) and call.func.id == "open"
+    assert isinstance(call.args[0], ast.Name) and call.args[0].id == "partial"
+    assert [keyword.arg for keyword in call.keywords] == ["opener"]
+    bindings = [node for node in ast.walk(builder) if isinstance(node, ast.Assign)
+                and any(isinstance(element, ast.Name) and element.id == "partial"
+                        for target in node.targets for element in ast.walk(target))]
+    assert len(bindings) == 1  # partial is bound once, from tempfile.mkstemp
+    value = bindings[0].value
+    assert isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+    assert value.func.attr == "mkstemp" and getattr(value.func.value, "id", None) == "tempfile"
+
+
+def test_the_delete_on_close_opener_refuses_anything_but_a_partial_file(tmp_path):
+    kept = tmp_path / "run.trcache"
+    kept.write_bytes(b"keep me")
+    with pytest.raises(ValueError, match="only an unfinished cache file"):
+        files._open_deleted_on_close(str(kept), os.O_RDONLY)
+    assert kept.read_bytes() == b"keep me"
+
+
 # -- cache_matches and load_trace ------------------------------------------------------------------
 
 
@@ -398,3 +434,48 @@ def test_cache_matches(trace, tmp_path):
         assert not cache_matches(db, str(trace), IndexOptions(architecture="arm"))
         assert not cache_matches(db, str(tmp_path / "missing"))
         assert not cache_matches(db, os.devnull)  # not a regular file
+
+
+# -- a cache held open by a loaded trace ----------------------------------------------------------
+
+
+def _partial_files(folder) -> list:
+    return [name for name in os.listdir(folder) if name.endswith(PARTIAL_SUFFIX)]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_TEMPORARY"), reason="only Windows refuses to replace an open file")
+def test_reloading_a_changed_trace_while_its_old_cache_is_open_indexes_once(trace, tmp_path, monkeypatch):
+    """Windows: the attached trace holds the old cache open, so the new one cannot be renamed over it."""
+    cache = str(tmp_path / ("run.trace" + CACHE_SUFFIX))
+    first, reused = load_trace(str(trace), cache)
+    assert not reused
+    with open(trace, "a") as handle:
+        handle.write("eip=0x401000\n")
+    passes = []
+    real_index = files.index_trace
+    monkeypatch.setattr(files, "index_trace", lambda *args: passes.append(None) or real_index(*args))
+    second, reused = load_trace(str(trace), cache)  # used to raise PermissionError after a full pass
+    assert not reused and second.step_count == first.step_count + 1 and len(passes) == 1
+    assert len(_partial_files(tmp_path)) == 1  # the new index, read from its unrenamed file
+    second.close()
+    assert _partial_files(tmp_path) == []  # deleted by the system once closed
+    first.close()
+    third, reused = load_trace(str(trace), cache)  # nothing holds the old cache now: it is replaced
+    assert not reused and third.step_count == first.step_count + 1 and len(passes) == 2
+    third.close()
+    assert _partial_files(tmp_path) == []
+
+
+def test_a_refused_rename_without_the_locked_list_still_fails_cleanly(trace, tmp_path, monkeypatch):
+    def refuse(source, target):
+        raise PermissionError(13, "Access is denied", target)
+
+    monkeypatch.setattr(files.os, "replace", refuse)
+    cache = tmp_path / "run.trcache"
+    with pytest.raises(PermissionError):
+        build_cache_file(str(trace), str(cache))
+    assert _partial_files(tmp_path) == [] and not cache.exists()
+    if not hasattr(os, "O_TEMPORARY"):  # elsewhere there is no delete-on-close file to fall back to
+        with pytest.raises(PermissionError):
+            build_cache_file(str(trace), str(cache), locked=[])
+        assert _partial_files(tmp_path) == []

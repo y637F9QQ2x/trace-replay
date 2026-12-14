@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import bisect
 from array import array
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
-from .errors import CacheError
+from .errors import CacheError, Cancelled
 from .store import U32, U64
 
-__all__ = ("PageIndex",)
+__all__ = ("POLL_ENTRIES", "PageIndex")
+
+POLL_ENTRIES = 1 << 16
+"""Entries :meth:`PageIndex.build` transposes between two ``cancelled()`` polls."""
 
 
 class PageIndex:
@@ -38,18 +41,22 @@ class PageIndex:
         self.masks = tuple(masks)
 
     @classmethod
-    def build(cls, page_column: array, seg_column: array, mask_columns: Sequence[array]) -> "PageIndex":
+    def build(cls, page_column: array, seg_column: array, mask_columns: Sequence[array],
+              cancelled: Optional[Callable[[], bool]] = None) -> "PageIndex":
         """Transpose segment-major entries (ascending segment order) into a page-major index.
 
         Each entry's page slot is found by a binary search of the sorted pages and kept in
         a compact array for the second pass, instead of a page -> slot dictionary (about a
-        hundred bytes less per distinct page).
+        hundred bytes less per distinct page).  ``cancelled()`` is polled every
+        :data:`POLL_ENTRIES` entries of each pass (:class:`Cancelled`).
         """
         count = len(page_column)
         pages = array(U64, sorted(set(page_column)))
         starts = array(U64, bytes(8 * (len(pages) + 1)))
         slots = array(U64, bytes(8 * count))
         for entry in range(count):
+            if cancelled is not None and not entry % POLL_ENTRIES and cancelled():
+                raise Cancelled("indexing the trace was cancelled")
             slot = bisect.bisect_left(pages, page_column[entry])
             slots[entry] = slot
             starts[slot + 1] += 1
@@ -59,6 +66,8 @@ class PageIndex:
         segs = array(U32, bytes(4 * count))
         masks = [array(U64, bytes(8 * count)) for _ in mask_columns]
         for entry in range(count):
+            if cancelled is not None and not entry % POLL_ENTRIES and cancelled():
+                raise Cancelled("indexing the trace was cancelled")
             slot = slots[entry]
             target = cursor[slot]
             cursor[slot] = target + 1

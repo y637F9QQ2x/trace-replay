@@ -123,6 +123,8 @@ FUNCTIONS = [
     ("binaryview", "BinaryView.remove_metadata", fake.FakeBinaryView.remove_metadata),
     ("function", "Function.set_auto_instr_highlight", fake.FakeFunction.set_auto_instr_highlight),
     ("function", "Function.get_instr_highlight", fake.FakeFunction.get_instr_highlight),
+    ("architecture", "Architecture.get_associated_arch_by_address",
+     fake.FakeArchitecture.get_associated_arch_by_address),
 ]
 
 
@@ -145,6 +147,7 @@ PROPERTIES = [
     ("binaryview", "Segment.start"),
     ("binaryview", "Segment.end"),
     ("filemetadata", "FileMetadata.session_id"),
+    ("function", "Function.arch"),
     ("plugin", "BackgroundTask.progress"),
     ("plugin", "BackgroundTask.cancelled"),
 ]

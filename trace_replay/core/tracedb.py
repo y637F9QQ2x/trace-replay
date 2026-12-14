@@ -115,6 +115,8 @@ class TraceDB:
         self._cache_bytes = 0
         self._cache_limit = max(1, cache_bytes)
         self._touched: OrderedDict = OrderedDict()
+        self._closed = False
+        """Set by :meth:`close`: a query still running then ends with :class:`Cancelled`."""
         toc = reader.toc
         registers = toc.get("registers")
         if (not isinstance(registers, list) or not 0 < len(registers) <= _REGISTER_NAME_LIMIT
@@ -210,7 +212,13 @@ class TraceDB:
         return cls(CacheReader(handle), handle if owns else None, cache_bytes)
 
     def close(self) -> None:
+        """Release the decoded segments and the owned file.
+
+        A query that is still running in another thread (a background search) then ends
+        with :class:`Cancelled` instead of an error about the closed file.
+        """
         with self._lock:
+            self._closed = True
             self._cache.clear()
             self._cache_sizes.clear()
             self._recent = None
@@ -238,6 +246,8 @@ class TraceDB:
 
     def _segment(self, number: int) -> SegmentData:
         with self._lock:
+            if self._closed:
+                raise Cancelled("the trace was closed")
             data = self._cache.get(number)
             if data is not None:
                 self._cache.move_to_end(number)

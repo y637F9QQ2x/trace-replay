@@ -6,8 +6,14 @@ Without disassembling, a call is recognised from what the trace shows it did:
   new stack pointer (one pointer below the old one), the value written is 1..15 bytes
   past the instruction, and the next instruction is not that address.
 * ARM / AArch64 (the return address goes to the link register): the next step has a
-  new link register value 2 or 4 bytes past the instruction (the Thumb bit cleared),
-  and the next instruction is not that address.
+  link register value 2 or 4 bytes past the instruction (the Thumb bit cleared), and
+  the next instruction is neither that address nor the instruction's fall-through.
+  The value need not be new: a call repeated from the same site writes the value the
+  link register already holds, which a trace does not log as a change.  An unchanged
+  value 4 bytes past an A32/Thumb instruction is not taken as a call when the
+  instruction 2 bytes past it has run before: that is a 2-byte Thumb call, the one that
+  wrote the value, and the instruction before it (a taken branch or conditional
+  return) is not a call.
 
 Stepping over a call goes to the first later step that runs the return address with
 the stack pointer back at its value before the call.  Stepping backwards over a return
@@ -37,8 +43,11 @@ def _sp(db: "TraceDB", step: int) -> Optional[int]:
     return db.registers(step).values[db.sp_index]
 
 
-def call_return(db: "TraceDB", step: int) -> Optional[tuple]:
-    """``(return address, stack pointer before the call)`` when step ``step`` runs a call, else None."""
+def call_return(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]] = None) -> Optional[tuple]:
+    """``(return address, stack pointer before the call)`` when step ``step`` runs a call, else None.
+
+    ``cancelled()`` is passed on to the trace query an unchanged link register needs.
+    """
     if not 0 <= step < db.step_count - 1 or db.sp_index < 0:
         return None
     here, there = db.registers(step), db.registers(step + 1)
@@ -51,11 +60,22 @@ def call_return(db: "TraceDB", step: int) -> Optional[tuple]:
             return None
         link_index = db.register_names.index(link)
         value = there.values[link_index]
-        if value is None or not there.is_changed(link_index):
+        if value is None:
             return None
         target = value & ~1
         if target - pc not in (2, 4) or next_pc == target:
             return None
+        if not there.is_changed(link_index):
+            if next_pc - pc in (2, 4):
+                # An unchanged link register at an instruction that falls through is a stale
+                # return address, e.g. a Thumb branch not taken 2 bytes before a call site.
+                return None
+            if (target - pc == 4 and db.arch.name != "aarch64"
+                    and db.prev_execution(pc + 2, step, cancelled) is not None):
+                # pc + 2 is the middle of a 4-byte call at pc, which never runs as an
+                # instruction; having run, it is the 2-byte Thumb call that wrote the stale
+                # value, and the instruction at pc (a taken branch or return) is no call.
+                return None
         return target, sp
     size = db.arch.pointer_size
     new_sp = there.values[db.sp_index]
@@ -77,7 +97,7 @@ def step_over_forward(db: "TraceDB", step: int, cancelled: Optional[Callable[[],
     """
     if step >= db.step_count - 1:
         return db.step_count - 1
-    found = call_return(db, step)
+    found = call_return(db, step, cancelled)
     if found is None:
         return step + 1
     target, sp = found
@@ -119,7 +139,7 @@ def return_from(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]
                 return None
             distance = max(pending, key=pending.__getitem__)
             found = pending[distance]
-            if call_return(db, found) == (pc, sp):
+            if call_return(db, found, cancelled) == (pc, sp):
                 return found
             following = db.prev_execution(pc - distance, found, cancelled)
             if following is None:
@@ -134,7 +154,7 @@ def return_from(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]
         candidate = db.prev_access(slot, before, WRITE, size, cancelled)
         if candidate is None:
             return None
-        if call_return(db, candidate) == (pc, sp):
+        if call_return(db, candidate, cancelled) == (pc, sp):
             return candidate
         before = candidate
     return None

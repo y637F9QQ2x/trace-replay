@@ -119,14 +119,49 @@ def code_ranges(bv: Any) -> list:
     return ranges
 
 
+def _decoding_architectures(bv: Any, address: int) -> list:
+    """The architectures to decode ``address`` with.
+
+    Those of the functions containing it (Thumb functions of an ARMv7 view are Thumb-2);
+    elsewhere the view's default architecture (None) and the one it associates with the
+    address as Thumb code (ARMv7: Thumb-2; any other architecture: itself, not repeated).
+    """
+    found: list = []
+    try:
+        for function in bv.get_functions_containing(address):
+            if function.arch is not None and function.arch not in found:
+                found.append(function.arch)
+    except Exception:
+        found = []
+    if found:
+        return found
+    found = [None]
+    try:
+        default = bv.arch
+        associated, _ = default.get_associated_arch_by_address(address | 1)
+        if associated is not None and associated != default:
+            found.append(associated)
+    except Exception:
+        pass
+    return found
+
+
 def instruction_verifier(bv: Any) -> Callable[[int, int], bool]:
-    """``verify(address, length)``: whether the view decodes an instruction of ``length`` bytes there."""
+    """``verify(address, length)``: whether the view decodes an instruction of ``length`` bytes there.
+
+    The instruction is decoded in the architecture of the code at the address (see
+    :func:`_decoding_architectures`), not always in the view's default one: an ARM ELF
+    view's default is ARMv7, which would decode Thumb code as A32.
+    """
 
     def verify(address: int, length: int) -> bool:
-        try:
-            return int(bv.get_instruction_length(address)) == length
-        except Exception:
-            return False
+        for arch in _decoding_architectures(bv, address):
+            try:
+                if int(bv.get_instruction_length(address, arch)) == length:
+                    return True
+            except Exception:
+                continue
+        return False
 
     return verify
 

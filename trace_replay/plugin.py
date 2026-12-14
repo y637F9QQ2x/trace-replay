@@ -275,7 +275,7 @@ class LoadTask(bn.BackgroundTaskThread):
             if adapter.restore_into(self.bv, session):
                 notes.append(session.address_map.describe() + " (saved)")
             elif self.rebase:
-                mapping, guess = adapter.guess_mapping(self.bv, session)
+                mapping, guess = adapter.guess_mapping(self.bv, session, self._is_cancelled)
                 if guess.confident:
                     session.set_address_map(mapping)
                     notes.append(f"{mapping.describe()} ({guess.describe()})")

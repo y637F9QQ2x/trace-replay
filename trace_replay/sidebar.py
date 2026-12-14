@@ -46,6 +46,8 @@ INCOMPLETE_TEXT = "[memory: search limit reached, some ?? bytes may be known fro
 MEMORY_VIEW_SEGMENTS = 64
 """Segments the memory view searches back (and ahead) for each byte: it is redrawn on every
 step on the main thread, so it looks less far than a script's query (512)."""
+STEP_BOX_MAX = 2**31 - 1
+"""The largest step the step box (a 32-bit Qt spin box) can show."""
 
 BACKGROUND = (40, 40, 44)
 UNMAPPED = (26, 26, 30)
@@ -145,8 +147,9 @@ class TimelineWidget(QWidget):
             return
         if delta > 0:
             session.step_backward()
-        else:
+        elif delta < 0:
             session.step_forward()
+        # 0: a horizontal wheel or swipe, or a trackpad scroll phase starting or ending
 
 
 class TraceSidebar(ui.SidebarWidget):
@@ -168,7 +171,7 @@ class TraceSidebar(ui.SidebarWidget):
         self._names: tuple = ()
         self._build()
         controller.add_listener(self._attached)
-        self.bind()
+        self._run(self.bind)
 
     # -- construction -----------------------------------------------------------------
 
@@ -276,7 +279,7 @@ class TraceSidebar(ui.SidebarWidget):
             except Exception:
                 data = None
         self.bv = data
-        self.bind()
+        self._run(self.bind)  # a failed redraw shows in the status line instead of escaping into Qt
 
     def notifyOffsetChanged(self, offset: int) -> None:  # noqa: N802 (Binary Ninja callback)
         if self.session is not None:
@@ -353,8 +356,13 @@ class TraceSidebar(ui.SidebarWidget):
                      f"No {label.lower()} of {format_address(address)} {'after' if forward else 'before'} this step.")
 
     def _step_entered(self) -> None:
-        if self.session is not None:
-            self.session.seek(self.step_box.value())
+        session = self.session
+        if session is None:
+            return
+        value = self.step_box.value()
+        if value == STEP_BOX_MAX and session.step > STEP_BOX_MAX:
+            return  # the box only shows the current step clamped to its range: leaving it is no seek
+        session.seek(value)
 
     def _register_clicked(self, row: int) -> None:
         session = self.session
@@ -410,8 +418,8 @@ class TraceSidebar(ui.SidebarWidget):
                     self.memory.setItem(row, column, QTableWidgetItem(""))
             self.timeline.update()
             return
-        self.step_box.setRange(0, min(session.step_count - 1, 2**31 - 1))
-        self.step_box.setValue(min(session.step, 2**31 - 1))
+        self.step_box.setRange(0, min(session.step_count - 1, STEP_BOX_MAX))
+        self.step_box.setValue(min(session.step, STEP_BOX_MAX))
         self.status.setText(session.status())
         self._draw_registers()
         self._draw_memory()

@@ -11,9 +11,11 @@ scripts:
 * :func:`load_trace` reuses a cache that matches the trace, or indexes the trace again.
 
 It imports only the standard library and the core, so scripts can use it outside
-Binary Ninja.  It deletes exactly one kind of file: the unfinished ``.partial`` cache
-file that :func:`build_cache_file` created itself in the same call, when indexing fails
-or is cancelled (see :func:`_remove_own_partial_file`).
+Binary Ninja.  It deletes exactly one kind of file: the ``.partial`` cache file that
+:func:`build_cache_file` created itself in the same call.  It removes that file when
+indexing fails or is cancelled (see :func:`_remove_own_partial_file`), and on Windows,
+when the finished file cannot be renamed over a cache that is still open, opens it so
+that the system deletes it once it is closed (see :func:`_open_deleted_on_close`).
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
-from typing import Callable, Optional
+from typing import BinaryIO, Callable, Optional
 
 from .core.errors import CacheError, ParseError
 from .core.indexer import IndexOptions, index_trace
@@ -76,6 +78,15 @@ def open_cache(path: str, cache_bytes: int = DEFAULT_CACHE_BYTES) -> TraceDB:
         raise
 
 
+def _open_owned(handle: BinaryIO) -> TraceDB:
+    """A :class:`TraceDB` that owns the open cache file ``handle`` (closed here when it is not a valid cache)."""
+    try:
+        return TraceDB.from_file(handle, owns=True)
+    except BaseException:
+        handle.close()
+        raise
+
+
 def cache_matches(db: TraceDB, trace_path: str, options: Optional[IndexOptions] = None) -> bool:
     """Whether ``db`` was built from the file at ``trace_path`` with the same architecture choice.
 
@@ -91,12 +102,26 @@ def cache_matches(db: TraceDB, trace_path: str, options: Optional[IndexOptions] 
 # ------------------------------------------------------------------------ writing
 
 
+def _open_deleted_on_close(path: str, flags: int) -> int:
+    """``os.open`` with Windows' ``O_TEMPORARY``: the system deletes the file once its last handle closes.
+
+    The second (and last) way the plugin deletes a file; see the ALLOW-LIST below.  It is
+    only ever the opener of the finished ``.partial`` file :func:`build_cache_file` created
+    in the same call; anything not named ``*.partial`` is refused with :class:`ValueError`.
+    """
+    if not basename(path).endswith(PARTIAL_SUFFIX):
+        raise ValueError(f"refusing to open {path!r} for deletion: only an unfinished cache file is ever deleted")
+    return os.open(path, flags | os.O_TEMPORARY)
+
+
 def build_cache_file(
     trace_path: str,
     cache_path: str,
     options: Optional[IndexOptions] = None,
     progress: Optional[Callable[[int, int, int], None]] = None,
     cancelled: Optional[Callable[[], bool]] = None,
+    *,
+    locked: Optional[list] = None,
 ) -> dict:
     """Index the trace at ``trace_path`` into the cache file ``cache_path``; returns the table of contents.
 
@@ -106,6 +131,12 @@ def build_cache_file(
     name is never followed, and two runs never share one) and renamed into place only
     when complete, so an interrupted run never leaves a cache that looks valid; on
     failure or cancellation only that partial file, created by this call, is removed.
+
+    On Windows a cache file that an open trace still reads cannot be replaced.  With a
+    ``locked`` list, the finished file is then not discarded: it is opened (for reading,
+    deleted by the system when that handle is closed) and appended to ``locked``, and
+    ``cache_path`` keeps the old cache.  Without the list the :class:`PermissionError`
+    is raised as before.
     """
     folder = os.path.dirname(cache_path) or "."
     with open_source(trace_path) as source:  # validate the trace before touching the cache folder
@@ -115,7 +146,12 @@ def build_cache_file(
         try:
             with os.fdopen(handle, "w+b") as sink:
                 toc = index_trace(source, sink, options, progress, cancelled)
-            os.replace(partial, cache_path)
+            try:
+                os.replace(partial, cache_path)
+            except PermissionError:
+                if locked is None or not hasattr(os, "O_TEMPORARY"):
+                    raise
+                locked.append(open(partial, "rb", opener=_open_deleted_on_close))
         except BaseException:
             _remove_own_partial_file(partial)  # the file mkstemp created for this call, never another
             raise
@@ -124,12 +160,17 @@ def build_cache_file(
 
 # ----------------------------------------------------------- the one file deletion
 #
-# ALLOW-LIST.  _remove_own_partial_file is the only code in the plugin that deletes a
-# file: tests/test_engineering_rules.py allows os.remove in this one function and checks
-# that build_cache_file is its only caller.  It receives only the path tempfile.mkstemp
-# has just returned to build_cache_file in the same call (a new file with a random name,
-# created exclusively by that call), and only when that call failed before renaming the
-# file into place.  Never pass it any other path.
+# ALLOW-LIST.  Two functions in the plugin delete a file, both only the path
+# tempfile.mkstemp has just returned to build_cache_file in the same call (a new file
+# with a random name, created exclusively by that call).  Never pass either any other path.
+#
+# * _remove_own_partial_file: tests/test_engineering_rules.py allows os.remove in this
+#   one function, and tests/test_files.py checks that build_cache_file is its only
+#   caller.  It runs only when that call failed before renaming the file into place.
+# * _open_deleted_on_close (above): tests/test_engineering_rules.py allows O_TEMPORARY
+#   (the system's delete-on-close) in this one function, and tests/test_files.py checks
+#   that build_cache_file is its only user, as the opener of that same partial file.  It
+#   runs only on Windows, when the finished file cannot be renamed over an open cache.
 
 
 def _remove_own_partial_file(path: str) -> None:
@@ -177,7 +218,12 @@ def load_trace(
                 if cache_matches(db, trace_path, options):
                     return db, True
                 db.close()
-        build_cache_file(trace_path, cache_path, options, progress, cancelled)
+        locked: list = []
+        build_cache_file(trace_path, cache_path, options, progress, cancelled, locked=locked)
+        if locked:
+            # The old cache is held open by a loaded trace (Windows): use the new index from
+            # its unrenamed file rather than indexing the whole trace a second time.
+            return _open_owned(locked[0]), False
         return open_cache(cache_path), False
     handle = tempfile.TemporaryFile()
     try:

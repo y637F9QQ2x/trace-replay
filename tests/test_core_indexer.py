@@ -224,3 +224,17 @@ def test_stats_json_round_trip():
     bad = stats.to_json()
     bad["lines"] = True
     assert TraceStats.from_json(bad) is None
+
+
+def test_cancel_during_the_index_transposition_is_honoured():
+    """The read loop polls only every PROGRESS_LINES lines: a Cancel pressed after it must still stop the build."""
+    text = fixture_text("x86_frame.trace")
+    pressed = []
+
+    def cancelled():
+        pressed.append(None)
+        return True  # pressed while the page indexes are built
+
+    with pytest.raises(Cancelled):
+        index_trace(TraceSource(io.BytesIO(text.encode("latin-1")), "t.trace"), io.BytesIO(), None, None, cancelled)
+    assert pressed

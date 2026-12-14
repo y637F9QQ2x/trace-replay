@@ -484,7 +484,7 @@ class _Builder:
             warnings=tuple(self.warnings),
         )
 
-    def finish(self, source: dict) -> dict:
+    def finish(self, source: dict, cancelled: Optional[Callable[[], bool]] = None) -> dict:
         if self.arch is None and self.pending:
             self._decide_arch()
         if self.segment is not None:
@@ -498,8 +498,8 @@ class _Builder:
         for checkpoint in self.checkpoints:
             flat.extend(checkpoint)
             flat.extend([0] * (count - len(checkpoint)))
-        executions = PageIndex.build(self.exec_page, self.exec_seg, (self.exec_mask,))
-        memory = PageIndex.build(self.mem_page, self.mem_seg, (self.mem_read, self.mem_write))
+        executions = PageIndex.build(self.exec_page, self.exec_seg, (self.exec_mask,), cancelled)
+        memory = PageIndex.build(self.mem_page, self.mem_seg, (self.mem_read, self.mem_write), cancelled)
         writer = self.writer
         arrays = {
             "seg_first": writer.array(self.seg_first).to_json(),
@@ -594,7 +594,7 @@ def index_trace(
                 raise Cancelled("indexing the trace was cancelled")
             if progress is not None:
                 progress(source.position(), source.size, builder.steps)
-    toc = builder.finish(source_info)
+    toc = builder.finish(source_info, cancelled)
     if progress is not None:
         progress(source.size, source.size, builder.steps)
     return toc

@@ -131,3 +131,27 @@ def test_check_rejects_inconsistent_indexes():
     bad = PageIndex(array(U64, [5]), array(U64, [0, 1]), array(U32, [0]), (array(U64, []),))
     with pytest.raises(CacheError, match="columns"):
         bad.check(1)
+
+
+def test_build_polls_cancellation_in_both_passes():
+    """Near the entry cap the transposition takes minutes: Cancel must reach it."""
+    from trace_replay.core.errors import Cancelled
+    from trace_replay.core.pageindex import POLL_ENTRIES
+
+    count = POLL_ENTRIES + 1
+    pages = array(U64, [entry % 7 for entry in range(count)])
+    segs = array(U32, [entry // 7 for entry in range(count)])
+    masks = [array(U64, [1] * count)]
+    for stop_at in (1, 2, 3, 4):  # each poll of the first pass, then of the second
+        calls = []
+
+        def cancelled():
+            calls.append(None)
+            return len(calls) == stop_at
+
+        with pytest.raises(Cancelled):
+            PageIndex.build(pages, segs, masks, cancelled)
+        assert len(calls) == stop_at
+    calls = []
+    index = PageIndex.build(pages, segs, masks, lambda: bool(calls.append(None)))
+    assert len(calls) == 4 and len(index.segs) == count

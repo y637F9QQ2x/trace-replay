@@ -493,3 +493,29 @@ def test_listeners_on_objects_are_weak(bn, view, session):
     assert calls == [view, view, view] and len(controller._listeners) == 1
     controller.remove_listener(calls.append)
     assert controller._listeners == []
+
+
+def test_instruction_verifier_decodes_in_the_architecture_of_the_code(bn):
+    """ARM ELF views default to ARMv7: Thumb code must be decoded as Thumb-2, not as A32."""
+    lengths = {0x8000: {"armv7": 4, "thumb2": 2}, 0x9000: {"armv7": 4, "thumb2": 2}, 0xA000: {"armv7": 4}}
+    bv = bn.BinaryView(start=0x8000, length=0x4000, arch="armv7", instruction_lengths=lengths)
+    bv.add_function(0x8000, 0x100, arch="thumb2")
+    bv.add_function(0xA000, 0x100)  # an ARM function
+    verify = adapter.instruction_verifier(bv)
+    assert verify(0x8000, 2) and not verify(0x8000, 4)  # inside a Thumb function
+    assert verify(0xA000, 4) and not verify(0xA000, 2)  # inside an ARM function
+    assert verify(0x9000, 2) and verify(0x9000, 4)  # no function: either ARMv7 or its Thumb-2
+    x86 = bn.BinaryView(start=0x401000, arch="x86", instruction_lengths={0x401000: {"x86": 3}})
+    assert adapter._decoding_architectures(x86, 0x401000) == [None]  # x86 associates no other architecture
+    assert adapter.instruction_verifier(x86)(0x401000, 3)
+
+    class Odd:
+        arch = None
+
+        def get_functions_containing(self, address):
+            raise RuntimeError("analysis not ready")
+
+        def get_instruction_length(self, address, arch=None):
+            return 2
+
+    assert adapter._decoding_architectures(Odd(), 0x10) == [None] and adapter.instruction_verifier(Odd())(0x10, 2)

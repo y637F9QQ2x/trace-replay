@@ -29,6 +29,10 @@ UI_FILES = {os.path.join(PACKAGE, "sidebar.py")}
 DELETE_ALLOWED = {(os.path.join(PACKAGE, "files.py"), "_remove_own_partial_file")}
 """The one file deletion: the unfinished cache file that ``files.build_cache_file`` created in the
 same call (its only caller, checked in ``tests/test_files.py``)."""
+DELETE_ON_CLOSE_ALLOWED = {(os.path.join(PACKAGE, "files.py"), "_open_deleted_on_close")}
+"""The one delete-on-close open (Windows ``O_TEMPORARY``): the finished cache file that
+``files.build_cache_file`` created in the same call (its only user, checked in ``tests/test_files.py``)."""
+DELETE_ON_CLOSE_NAMES = {"O_TEMPORARY", "FILE_FLAG_DELETE_ON_CLOSE", "FILE_DELETE_ON_CLOSE"}
 
 
 def _rel(path: str) -> str:
@@ -209,6 +213,37 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
             if func.attr in DANGEROUS_OS:
                 assert (path, name) in DELETE_ALLOWED, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+
+
+def _delete_on_close_uses(tree: ast.AST) -> set:
+    """Line numbers of every use of a delete-on-close flag (attribute, name or string; ``hasattr`` only tests it)."""
+    tests = {id(argument) for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "hasattr" for argument in node.args}
+    found = set()
+    for node in ast.walk(tree):
+        if id(node) in tests:
+            continue
+        if isinstance(node, ast.Attribute) and node.attr in DELETE_ON_CLOSE_NAMES:
+            found.add(node.lineno)
+        elif isinstance(node, ast.Name) and node.id in DELETE_ON_CLOSE_NAMES:
+            found.add(node.lineno)
+        elif isinstance(node, ast.Constant) and node.value in DELETE_ON_CLOSE_NAMES:
+            found.add(node.lineno)
+    return found
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_delete_on_close_opens_only_in_the_allowed_function(path):
+    """The system's delete-on-close is a file deletion too: only the allow-listed function may ask for it."""
+    tree = _tree(path)
+    allowed = set()
+    for function in [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        if (path, function.name) in DELETE_ON_CLOSE_ALLOWED:
+            allowed |= _delete_on_close_uses(function)
+    stray = _delete_on_close_uses(tree) - allowed
+    assert not stray, f"{_rel(path)}:{sorted(stray)} opens a file to be deleted on close"
+    if (path, "_open_deleted_on_close") in DELETE_ON_CLOSE_ALLOWED:
+        assert allowed, "the allow-listed delete-on-close function no longer uses O_TEMPORARY: update the list"
 
 
 FILE_SYSTEM_MODULES = {"os", "tempfile", "shutil", "pathlib", "glob", "fileinput", "mmap", "filecmp", "ntpath",

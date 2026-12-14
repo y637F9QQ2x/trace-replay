@@ -575,3 +575,24 @@ def test_missing_trace_is_not_retried(bn, view, tmp_path):
     task.start()
     assert adapter.CONTROLLER.session(view) is None and not bn.logged("warn", "cannot be written")
     assert bn.message_boxes and bn.message_boxes[-1]["title"].endswith("Load Trace")
+
+
+def test_cancel_during_the_load_address_inference_stops_the_load(bn, slid_view, trace, monkeypatch):
+    """Cancel pressed while Load Trace infers the base: the trace is not attached after all."""
+    task = plugin.LoadTask(slid_view, trace, None, plugin._index_options(), True)
+    real_verifier = adapter.instruction_verifier
+
+    def cancelling_verifier(bv):
+        verify = real_verifier(bv)
+
+        def check(address, length):
+            task.cancel()  # the user presses Cancel once inference has started
+            return verify(address, length)
+
+        return check
+
+    monkeypatch.setattr(adapter, "instruction_verifier", cancelling_verifier)
+    adapter.CONTROLLER.detach(slid_view)
+    task.start()
+    assert task.finished and task.session is None
+    assert adapter.CONTROLLER.session(slid_view) is None and not bn.message_boxes

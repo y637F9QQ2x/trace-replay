@@ -108,9 +108,79 @@ def test_unknown_values_are_not_calls():
     assert return_from(db, 1) is None
 
 
-def test_link_register_must_change():
+def test_link_register_restated_with_the_same_value_is_a_repeated_call():
+    # A call repeated from one site writes the return address lr already holds.
     db = open_text("x0=0x0,sp=0x100,lr=0x404,pc=0x400\nlr=0x404,pc=0x500\npc=0x404\n")
-    assert call_return(db, 0) is None  # lr re-stated with the same value
+    assert call_return(db, 0) == (0x404, 0x100)
+
+
+def test_unchanged_link_register_at_a_fall_through_is_not_a_call():
+    # Thumb: a branch not taken at 0x400 falls through to the call site at 0x402 while lr
+    # still holds 0x404 from an earlier call there; the 4-byte instruction at 0x3fc too.
+    db = open_text("r0=0x0,sp=0x100,lr=0x405,pc=0x3fc\npc=0x400\npc=0x402\n")
+    assert db.arch.link_register == "lr"
+    assert call_return(db, 0) is None and call_return(db, 1) is None
+
+
+THUMB_RETURN_BEFORE_SHORT_CALL = (
+    # Thumb: ``0x3fe: it eq; popeq {pc}``-style return (or a taken branch), then a 2-byte
+    # ``0x400: blx r3`` whose return address 0x402 stays in lr after the first call.
+    "r0=0x0,r3=0x600,sp=0x100,lr=0x0,pc=0x3fe\n"  # 0: falls through
+    "pc=0x400\n"  # 1: blx r3 (lr written)
+    "lr=0x403,pc=0x600\n"  # 2: callee
+    "pc=0x402\n"  # 3: back at the return address
+    "pc=0x3fe\n"  # 4: taken: returns to 0x800 with lr still 0x403
+    "sp=0x108,pc=0x800\n"  # 5
+    "sp=0x100,pc=0x3fe\n"  # 6: falls through
+    "pc=0x400\n"  # 7: blx r3 again (lr rewritten with the same value)
+    "pc=0x600\n"  # 8
+    "pc=0x402\n"  # 9
+    "pc=0x404\n"  # 10
+)
+
+
+def test_unchanged_link_register_after_a_short_thumb_call_is_not_a_call_before_it():
+    db = open_text(THUMB_RETURN_BEFORE_SHORT_CALL)
+    assert db.arch.link_register == "lr" and db.arch.name != "aarch64"
+    assert call_return(db, 1) == (0x402, 0x100)
+    assert call_return(db, 4) is None  # 0x402 - 4, but the 2-byte call at 0x400 wrote lr
+    assert step_over_forward(db, 4) == 5 and step_over_forward(db, 4, lambda: False) == 5
+    assert call_return(db, 7) == (0x402, 0x100)  # a repeated call from the same site still is one
+    assert step_over_forward(db, 7) == 9
+    assert return_from(db, 9) == 7 and step_over_backward(db, 9) == 7
+    assert return_from(db, 3) == 1
+    assert return_from(db, 5) is None
+
+
+def test_repeated_four_byte_thumb_call_with_an_unchanged_link_register():
+    # Thumb ``0x400: bl 0x600`` (4 bytes) twice: 0x402 is inside it and never runs.
+    db = open_text("r0=0x0,sp=0x100,lr=0x0,pc=0x3fe\npc=0x400\nlr=0x405,pc=0x600\npc=0x404\n"
+                   "pc=0x3fe\npc=0x400\npc=0x600\npc=0x404\npc=0x406\n")
+    assert db.arch.name != "aarch64"
+    assert call_return(db, 1) == (0x404, 0x100) and call_return(db, 5) == (0x404, 0x100)
+    assert step_over_forward(db, 5) == 7 and return_from(db, 7) == 5
+
+
+def _aarch64_call_loop(iterations: int) -> str:
+    """``L: nop; bl leaf; subs; b.ne L`` with ``leaf: add; ret``: lr is logged only on the first call."""
+    lines = ["x0=0x%x,x1=0x0,lr=0x0,sp=0x7ffff000,pc=0x400100,nzcv=0x0" % iterations]
+    for index in range(iterations):
+        left = iterations - index - 1
+        lines += ["pc=0x400104", "lr=0x400108,pc=0x400200" if index == 0 else "pc=0x400200",
+                  "x1=0x%x,pc=0x400204" % (index + 1), "pc=0x400108", "x0=0x%x,pc=0x40010c" % left]
+        lines.append("pc=0x400100" if left else "pc=0x400110")
+    return "\n".join(lines) + "\n"
+
+
+def test_repeated_link_calls_from_one_site_are_stepped_over():
+    db = open_text(_aarch64_call_loop(3))
+    assert db.arch.name == "aarch64"
+    for call in (1, 7, 13):  # the bl of each iteration
+        assert db.pc(call) == 0x400104
+        assert call_return(db, call) == (0x400108, 0x7ffff000)
+        assert step_over_forward(db, call) == call + 3  # past the callee, at the return address
+        assert return_from(db, call + 3) == call  # this iteration's call, not the first one
+        assert step_over_backward(db, call + 3) == call
 
 
 def test_generic_link_architecture_without_lr_in_table():

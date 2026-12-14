@@ -477,6 +477,11 @@ class FakeArchitecture:
     def __repr__(self) -> str:
         return f"<arch: {self.name}>"
 
+    def get_associated_arch_by_address(self, addr: int) -> tuple:
+        if self.name == "armv7" and addr & 1:
+            return ARCHITECTURES["thumb2"], addr & ~1
+        return self, addr
+
 
 ARCHITECTURES = {name: FakeArchitecture(name, size) for name, size in
                  (("x86", 4), ("x86_64", 8), ("armv7", 4), ("thumb2", 4), ("aarch64", 8), ("mips32", 4))}
@@ -509,6 +514,7 @@ class FakeFunction:
         self.start = start
         self.size = size
         self.name = name or f"sub_{start:x}"
+        self.arch = view.arch
         self.auto_highlights: dict = {}
         self.highlight_calls: list = []
 
@@ -547,8 +553,10 @@ class FakeBinaryView:
     def segments(self) -> list:
         return list(self._segments)
 
-    def add_function(self, start: int, size: int = 0x40, name: str = "") -> FakeFunction:
+    def add_function(self, start: int, size: int = 0x40, name: str = "", arch: Optional[str] = None) -> FakeFunction:
         function = FakeFunction(self, start, size, name)
+        if arch is not None:
+            function.arch = ARCHITECTURES[arch]
         self.functions.append(function)
         return function
 
@@ -556,7 +564,11 @@ class FakeBinaryView:
         return [function for function in self.functions if function.start <= addr < function.start + function.size]
 
     def get_instruction_length(self, addr: int, arch: Any = None) -> int:
-        return int(self.instruction_lengths.get(addr, 0))
+        """``instruction_lengths`` maps an address to a length, or to {architecture name: length}."""
+        length = self.instruction_lengths.get(addr, 0)
+        if isinstance(length, dict):
+            length = length.get((arch or self.arch).name, 0)
+        return int(length)
 
     def navigate(self, view_name: str, offset: int) -> bool:
         if not self.navigable:
