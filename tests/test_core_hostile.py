@@ -2,12 +2,14 @@
 
 These are regression tests for resource bugs: a trace for an unlisted architecture
 with more than 64 register names used to crash the indexer (``OverflowError`` from a
-64-bit change mask), invented register names were remembered without limit, and the
-lines held while the architecture is undecided were bounded only by their count.
+64-bit change mask), invented register names were remembered without limit, names
+padded with whitespace were remembered at full length, and the lines held while the
+architecture is undecided were bounded only by their count.
 """
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import struct
@@ -25,6 +27,7 @@ from trace_replay.core.arch import generic_architecture
 from trace_replay.core.errors import CacheError, Cancelled, ParseError
 from trace_replay.core.indexer import (
     MAX_SEGMENT_BYTES,
+    MAX_SPELLING_LENGTH,
     PENDING_BYTES,
     PENDING_FIELDS,
     PENDING_NAMES,
@@ -100,6 +103,52 @@ def test_indexing_memory_stays_flat_with_invented_register_names():
 
     small, large = _peak(text(10_000)), _peak(text(40_000))
     assert large < small + (512 << 10), (small, large)
+
+
+def _gzip_peak(text: str) -> int:
+    """Peak traced memory while indexing ``text`` from a gzip file into a file.
+
+    A few kilobytes of gzip expand to megabytes of text, so only what the indexer
+    keeps from line to line can grow with the number of lines.
+    """
+    source = TraceSource(io.BytesIO(gzip.compress(text.encode("ascii"))), "hostile.trace.gz")
+    with tempfile.TemporaryFile() as sink:
+        tracemalloc.start()
+        try:
+            index_trace(source, sink, IndexOptions())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    return peak
+
+
+def test_whitespace_padded_spellings_are_read_but_not_remembered_at_full_length():
+    """Every new spelling of a register used to be remembered for the fast path, padding included."""
+    builder = _builder(architecture="x86_64")
+    builder.feed("rax=0x1,rip=0x10")
+    tab = "\t"
+    for index in range(64):
+        spaces = " " * (4096 + index)
+        tabs = tab * (4096 + index)
+        builder.feed(f"rip=0x10,{spaces}rax={index:#x},rbx{tabs}=0x2")
+    assert max(len(key) for key in builder.index_of) <= MAX_SPELLING_LENGTH
+    assert builder.values[builder.index_of["rax"]] == 63
+    assert builder.values[builder.index_of["rbx"]] == 2
+    assert builder.dropped == 0 and builder.bad_fields == 0 and builder.steps == 65
+    builder.feed("rip=0x10, rax=0x7")
+    assert " rax" in builder.index_of  # a short spelling keeps its fast path
+    assert builder.values[builder.index_of["rax"]] == 7
+
+
+def test_indexing_memory_stays_flat_with_whitespace_padded_names():
+    """A gzip trace of names padded with a megabyte of spaces each used to keep every padded spelling."""
+    def text(count: int) -> str:
+        return "rax=0x1,rip=0x10\n" + "".join(
+            "rip=0x10," + " " * ((1 << 20) + index) + "rax=0x1\n" for index in range(count)
+        )
+
+    small, large = _gzip_peak(text(4)), _gzip_peak(text(32))
+    assert large < small + (2 << 20), (small, large)
 
 
 # -- the undecided architecture ---------------------------------------------------------------

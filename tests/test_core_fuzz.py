@@ -13,7 +13,7 @@ from helpers import cache_bytes, fixture_text
 from trace_replay.core import indexer
 from trace_replay.core.arch import X86_64
 from trace_replay.core.errors import CacheError, ParseError
-from trace_replay.core.indexer import IndexOptions, index_trace
+from trace_replay.core.indexer import MAX_SPELLING_LENGTH, IndexOptions, index_trace
 from trace_replay.core.parser import SPLIT_WINDOW, parse_line
 from trace_replay.core.segment import SegmentBuilder, decode_segment
 from trace_replay.core.source import TraceSource
@@ -103,6 +103,44 @@ def test_fast_tokenizer_agrees_with_the_reference_parser():
             index = builder.index_of.get(X86_64.canonical(name), builder.index_of.get(name))
             expected.append((index, value))
         assert [(index, value) for index, value in fast_registers] == expected, line
+
+
+PADDING = " \t\x0b\x0c\x1c\x1d\x1e\x1f\x85\xa0"
+"""Characters ``str.strip`` removes around a field's name."""
+
+
+def test_whitespace_padded_names_agree_with_the_reference_parser():
+    """Padded names read alike on both paths, and only short spellings are remembered."""
+    rng = random.Random(1007)
+    builder = indexer._Builder(CacheWriter(io.BytesIO()), IndexOptions(architecture="x86_64"))
+    names = ["rax", "RAX", "rbx", "Rip", "eflags", "r15", "q1", "mr", "mw"]
+
+    def padding() -> str:
+        return "".join(rng.choice(PADDING) for _ in range(rng.choice((0, 1, 3, 40, 300))))
+
+    for _ in range(ITERATIONS):
+        fields = []
+        for _ in range(rng.randint(1, 8)):
+            name = rng.choice(names)
+            if name in ("mr", "mw"):
+                value = f"{rng.randrange(1 << 32):#x}:{rng.randbytes(rng.randint(1, 8)).hex()}"
+            elif rng.random() < 0.05:
+                value = "0xGG"
+            else:
+                value = f"{rng.getrandbits(64):#x}"
+            fields.append(f"{padding()}{name}{padding()}={value}")
+        line = ",".join(fields).strip()
+        fast_registers, fast_accesses, fast_bad = builder._tokenize(line)
+        registers, accesses, bad = parse_line(line)
+        assert fast_accesses == accesses, line
+        assert fast_bad == bad, line
+        assert len(fast_registers) == len(registers), line
+        expected = []
+        for name, value in registers:
+            index = builder.index_of.get(X86_64.canonical(name), builder.index_of.get(name))
+            expected.append((index, value))
+        assert fast_registers == expected, line
+    assert max(len(key) for key in builder.index_of) <= MAX_SPELLING_LENGTH
 
 
 def test_indexing_damaged_traces():

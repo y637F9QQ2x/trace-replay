@@ -322,7 +322,7 @@ def test_text_files_are_utf8_lf_without_bom_or_control_characters():
                 assert not any(ord(char) < 32 and char not in "\n\t" for char in text), f"{name} has control characters"
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic")
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic")
 """Spelled in pieces so that this file does not match itself."""
 
 

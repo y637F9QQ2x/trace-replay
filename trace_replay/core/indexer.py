@@ -33,7 +33,17 @@ from typing import Any, BinaryIO, Callable, Optional
 from .arch import PC_CANDIDATES, SP_CANDIDATES, ArchSpec, architecture_by_name, detect_architecture, generic_architecture
 from .errors import Cancelled, ParseError
 from .pageindex import PageIndex
-from .parser import ACCESS_KINDS, MAX_LINE_FIELDS, MAX_VALUE, READ, ParseLimits, _fields, _parse_line, parse_line
+from .parser import (
+    ACCESS_KINDS,
+    MAX_LINE_FIELDS,
+    MAX_NAME_LENGTH,
+    MAX_VALUE,
+    READ,
+    ParseLimits,
+    _fields,
+    _parse_line,
+    parse_line,
+)
 from .segment import ACCESS_ITEM_BYTES, MAX_SEGMENT_BLOB_BYTES, SegmentBuilder
 from .source import TraceSource
 from .store import U32, U64, CacheWriter
@@ -47,6 +57,9 @@ PROGRESS_BYTES = 4 << 20
 trace of long lines is checked for cancellation as often as one of short lines."""
 SPELLING_LIMIT = 4096
 """Register spellings remembered for the fast path (a hostile trace can invent any number)."""
+MAX_SPELLING_LENGTH = 2 * MAX_NAME_LENGTH
+"""The longest spelling (a name with the spaces around it) remembered for the fast path; a
+name padded with megabytes of whitespace is still read, but its spelling is not kept."""
 PENDING_FIELDS = 1 << 14
 """Fields held while the architecture is undecided; past this it is decided at once."""
 PENDING_BYTES = 8 << 20
@@ -263,7 +276,8 @@ class _Builder:
 
         Fields spelled the way the register table knows them take a fast path; anything
         else (other letter case, spaces, unknown names, damage) goes through
-        :func:`parse_line`, and a new spelling of a known register is remembered.  Like
+        :func:`parse_line`, and a new spelling of a known register is remembered when it
+        is at most :data:`MAX_SPELLING_LENGTH` characters.  Like
         :func:`parse_line`, a line is read up to :data:`~.parser.MAX_LINE_FIELDS` non-empty
         fields and the rest counts as one bad field.
         """
@@ -316,7 +330,7 @@ class _Builder:
             accesses.extend(more)
             for name, number in names:
                 index = self._resolve(name)
-                if len(index_of) < SPELLING_LIMIT:
+                if len(key) <= MAX_SPELLING_LENGTH and len(index_of) < SPELLING_LIMIT:
                     index_of[key] = index
                 registers.append((index, number))
         return registers, accesses, bad
