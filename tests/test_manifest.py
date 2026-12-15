@@ -157,7 +157,7 @@ def test_workflows():
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in ci
-    assert "ubuntu-latest, windows-latest, macos-latest" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     release = _read(".github/workflows/release.yml")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
 
