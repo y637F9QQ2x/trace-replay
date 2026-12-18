@@ -7,8 +7,9 @@ import os
 
 import pytest
 
-from helpers import open_fixture
+from helpers import open_fixture, open_text
 from trace_replay import bn_adapter as adapter
+from trace_replay.core.bookmarks import MAX_BOOKMARKS, MAX_NOTE, Bookmarks
 from trace_replay.core.rebase import AddressMap
 from trace_replay.core.session import TraceSession
 
@@ -120,6 +121,43 @@ def test_parse_address(view, session):
 
     with pytest.raises(ValueError):
         adapter.parse_address(Odd(), "something")
+
+
+def test_parse_address_prefers_a_symbol_over_a_hex_reading(bn, session):
+    """``add``, ``_add`` and ``face`` are hex digits too: a symbol of that name wins, as in Binary Ninja."""
+    bv = bn.BinaryView(start=0x400000, length=0x10000, arch="x86",
+                       symbols={"main": 0x401000, "add": 0x401100, "_add": 0x401200, "face": 0x401300})
+    assert adapter.parse_address(bv, "add") == 0x401100
+    assert adapter.parse_address(bv, "_add") == 0x401200
+    assert adapter.parse_address(bv, " face ") == 0x401300
+    slid = TraceSession(session.db, AddressMap(0x1000))
+    assert adapter.parse_address(bv, "_add", 0, slid) == 0x401200 - 0x1000  # a binary address, mapped to the trace
+    assert adapter.parse_address(bv, "0xadd") == 0xADD and adapter.parse_address(bv, "0XFACE") == 0xFACE
+    assert adapter.parse_address(bv, "#2781") == 2781  # explicit numbers never look up symbols
+    assert adapter.parse_address(bv, "beef") == 0xBEEF and adapter.parse_address(bv, "dead_beef") == 0xDEADBEEF
+
+    class Broken:
+        def get_symbols_by_name(self, name):
+            raise RuntimeError("analysis not ready")
+
+    assert adapter.parse_address(Broken(), "add") == 0xADD
+
+    class Odd:
+        def __init__(self, address):
+            self.address = address
+
+    class Strange:
+        def get_symbols_by_name(self, name):
+            return [Odd(-1), Odd(1 << 64), Odd("x"), type("Gone", (), {"address": property(lambda s: 1 // 0)})(),
+                    Odd(0x1234)]
+
+    assert adapter.parse_address(Strange(), "add") == 0x1234  # the first usable address
+
+    class Empty:
+        def get_symbols_by_name(self, name):
+            return None
+
+    assert adapter.parse_address(Empty(), "add") == 0xADD
 
 
 def test_parse_address_rejects_addresses_past_64_bits(view):
@@ -311,15 +349,21 @@ def test_state_from_a_newer_release_is_left_unchanged(bn, view, session):
     assert adapter.remembered(view, session.db.source_fingerprint) is not None
 
 
-def test_pruning_crafted_state_is_linear(view, session):
+def test_pruning_crafted_state_is_linear(view, session, monkeypatch):
     """Removing the least recently used entries one min() scan at a time took hours for 100,000 entries."""
     import time
 
     traces = {f"trace{index:06d}": {"path": f"/t/{index}", "used": index % 997} for index in range(50_000)}
     view.metadata[adapter.METADATA_KEY] = json.dumps({"format": 1, "traces": traces, "last": None})
+    ranked = []
+    original = adapter._used
+    monkeypatch.setattr(adapter, "_used", lambda entry: ranked.append(1) or original(entry))
     started = time.monotonic()
     adapter.remember_trace(view, session)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    elapsed = time.monotonic() - started
+    if os.environ.get("TRACE_REPLAY_PERF"):
+        assert elapsed < 30  # an algorithmic bound, not a benchmark (opt-in: shared CI runners vary)
+    assert len(ranked) <= len(traces)  # each entry is ranked once, not once per entry dropped
     kept = adapter.load_state(view)["traces"]
     assert len(kept) == adapter.MAX_REMEMBERED_TRACES and session.db.source_fingerprint in kept
     assert kept[session.db.source_fingerprint]["used"] == 997
@@ -349,6 +393,308 @@ def test_saving_state_can_fail(bn, session):
     assert not adapter.save_state(Locked(), {})
     adapter.remember_trace(Locked(), session)
     assert bn.logged("warn", "could not save the trace state")
+
+
+def test_a_used_counter_past_any_bound_does_not_block_saving(bn, view, session):
+    """A 4,300-digit "used" made every later save fail (its successor cannot be written as JSON)."""
+    huge = "9" * 4300
+    view.metadata[adapter.METADATA_KEY] = (
+        '{"format": 1, "traces": {"crafted": {"path": "/x", "slide": 0, "used": ' + huge + '}}, "last": "crafted"}')
+    adapter.remember_trace(view, session)
+    assert not bn.logged("warn", "could not save the trace state")
+    assert adapter.last_trace_path(view) == "/t/frame.trace"
+    traces = adapter.load_state(view)["traces"]
+    assert traces[session.db.source_fingerprint]["used"] == 1  # the crafted counter ranks as 0
+    session.toggle_bookmark("later")  # nothing attached: the session only
+    adapter.remember_trace(view, session)
+    assert adapter.remembered(view, session.db.source_fingerprint)["bookmarks"]["bookmarks"] == [[0, "later"]]
+    assert adapter._used({"used": 1 << 62}) == 0 and adapter._used({"used": 2.0}) == 0
+    assert adapter._used({"used": True}) == 0 and adapter._used({"used": (1 << 62) - 1}) == (1 << 62) - 1
+
+
+def test_the_newest_trace_is_kept_when_crafted_counters_reach_the_cap(view, session, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_REMEMBERED_TRACES", 2)
+    top = adapter.MAX_USED - 1
+    adapter.save_state(view, {"format": 1, "traces": {"a": {"path": "/a", "used": top}, "b": {"path": "/b", "used": top}},
+                              "last": "a"})
+    adapter.remember_trace(view, session)
+    traces = adapter.load_state(view)["traces"]
+    assert session.db.source_fingerprint in traces and len(traces) == 2
+    assert traces[session.db.source_fingerprint]["used"] == top
+
+
+def _worst_entry(bookmarks: int, index: int = 0) -> tuple:
+    """A key and an entry at every limit, as remember_trace writes them: the longest key and path, the
+    largest numbers, and ``bookmarks`` bookmarks whose notes are as long as allowed, all made of a
+    character JSON escapes the most (one outside the BMP: two \\uXXXX escapes)."""
+    marks = Bookmarks()
+    for number in range(bookmarks):
+        assert marks.add((1 << 64) - 1 - number, "\U0001f600" * (MAX_NOTE + 100))  # notes are cut to MAX_NOTE
+    entry = {"path": "\U0001f600" * adapter.MAX_PATH_CHARS, "slide": (1 << 64) - 1,
+             "bookmarks": marks.to_json(), "used": adapter.MAX_USED - 1}
+    return f"{(1 << 64) - 1 - index}:{'f' * 40}", entry
+
+
+def test_the_size_cap_covers_the_largest_state_any_release_writes():
+    """The cap was 4 MiB, below what the bookmark limits let every release write (about 1.9 GB)."""
+    key, entry = _worst_entry(1)
+    assert len(key) == adapter._KEY_CHARS
+    assert len(json.dumps(entry["bookmarks"]["bookmarks"][0])) + len(", ") == adapter._BOOKMARK_CHARS
+    sizes = []
+    for count in (0, 1, 2, 3):
+        key, entry = _worst_entry(count)
+        written = len(json.dumps({key: entry})) - len("{}") + len(", ")  # '"key": {...}, ' inside the traces
+        assert written <= adapter._ENTRY_CHARS + count * adapter._BOOKMARK_CHARS
+        sizes.append(written)
+    assert sizes[2] - sizes[1] == sizes[3] - sizes[2] == adapter._BOOKMARK_CHARS  # each bookmark adds exactly that
+    # Every remembered trace at every limit with one bookmark; each further bookmark adds _BOOKMARK_CHARS.
+    traces = dict(_worst_entry(1, index) for index in range(adapter.MAX_REMEMBERED_TRACES))
+    text = json.dumps({"format": 1, "traces": traces, "last": key})
+    largest = len(text) + adapter.MAX_REMEMBERED_TRACES * (MAX_BOOKMARKS - 1) * adapter._BOOKMARK_CHARS
+    assert largest <= adapter.MAX_STATE_CHARS
+    assert adapter.MAX_STATE_CHARS - largest < adapter.MAX_STATE_CHARS // 1000  # a bound, not a guess
+
+
+def test_state_saved_by_an_earlier_release_past_4_mib_is_read_and_kept(bn, view, session):
+    """1.0.3 had no size cap: its 5 MB state was read as no state at all, and the next save kept only the new trace."""
+    note = "n" * MAX_NOTE
+    heavy = {"path": "/t/heavy.trace", "slide": 0x1000, "used": 1,
+             "bookmarks": {"format": 1, "bookmarks": [[step, note] for step in range(MAX_BOOKMARKS)]}}
+    kana = {"path": "/t/kana.trace", "slide": 0, "used": 2,  # JSON escapes each character to \uXXXX
+            "bookmarks": {"format": 1, "bookmarks": [[step, "ト" * MAX_NOTE] for step in range(1500)]}}
+    light = {"path": "/t/light.trace", "slide": 0, "used": 3, "bookmarks": {"format": 1, "bookmarks": [[1, "x"]]}}
+    old = {"format": 1, "traces": {"heavy": heavy, "kana": kana, "light": light}, "last": "light"}
+    text = json.dumps(old)  # as 1.0.3 wrote it
+    assert len(text) > 2 * (4 << 20) and len(json.dumps({"format": 1, "traces": {"kana": kana}})) > 4 << 20
+    view.metadata[adapter.METADATA_KEY] = text
+    assert adapter.last_trace_path(view) == "/t/light.trace" and adapter.has_saved_trace(view)
+    assert adapter.remembered(view, "light") == light and adapter.remembered(view, "heavy") == heavy
+    assert adapter.remembered(view, "kana") == kana
+    session.bookmarks.add(2, "mine")
+    adapter.remember_trace(view, session)
+    traces = adapter.load_state(view)["traces"]
+    assert set(traces) == {"heavy", "kana", "light", session.db.source_fingerprint}
+    assert traces["heavy"] == heavy and traces["kana"] == kana and traces["light"] == light  # nothing dropped
+    assert traces[session.db.source_fingerprint]["bookmarks"]["bookmarks"] == [[2, "mine"]]
+    assert adapter.last_trace_path(view) == "/t/frame.trace"
+    assert not bn.logged("warn")
+
+
+def test_bookmarks_at_the_limits_are_all_saved_and_restored(bn, view):
+    """10,000 bookmarks with 500-character notes (5 MB of JSON) were all dropped when the trace was saved."""
+    db = open_text("eax=0x0,esp=0x1000,eip=0x401000\n" + "eip=0x401001\n" * 11_999)
+    assert db.step_count == 12_000
+    session = TraceSession(db, AddressMap(0, [(0x400000, 0x410000)]), "/t/long.trace")
+    for step in range(MAX_BOOKMARKS):
+        assert session.bookmarks.add(step, f"{step:05d} " + "n" * MAX_NOTE)  # cut to MAX_NOTE characters
+    assert not session.bookmarks.add(MAX_BOOKMARKS, "one too many")
+    adapter.remember_trace(view, session)
+    assert len(view.metadata[adapter.METADATA_KEY]) > 5_000_000
+    assert not bn.logged("warn")
+    fresh = TraceSession(db, AddressMap(0, [(0x400000, 0x410000)]))
+    assert adapter.restore_into(view, fresh)
+    assert len(fresh.bookmarks) == MAX_BOOKMARKS and list(fresh.bookmarks) == list(session.bookmarks)
+    assert fresh.bookmarks.note(9999) == "09999 " + "n" * (MAX_NOTE - 6)
+
+
+def test_saved_state_over_the_size_cap_is_not_parsed_and_left_unchanged(bn, view, session, monkeypatch):
+    """No release writes more than MAX_STATE_CHARS: a longer state is not parsed (it is untrusted), and
+    saving leaves it unchanged (as for a newer format) instead of replacing it with the current trace alone."""
+    text = json.dumps({"format": 1, "traces": {"k": {"path": "/x", "used": 1, "note": "x" * 5000}}, "last": "k"})
+    view.metadata[adapter.METADATA_KEY] = text
+    monkeypatch.setattr(adapter, "MAX_STATE_CHARS", len(text))  # at the cap: read
+    assert adapter.last_trace_path(view) == "/x"
+    monkeypatch.setattr(adapter, "MAX_STATE_CHARS", len(text) - 1)  # one character over: not parsed
+    parsed = []
+    original = adapter.json.loads
+    monkeypatch.setattr(adapter.json, "loads", lambda raw, *args, **kwargs: parsed.append(len(raw)) or original(raw))
+    assert adapter.load_state(view) == {"format": 1, "traces": {}, "last": None}
+    assert adapter.last_trace_path(view) is None and not adapter.has_saved_trace(view)
+    assert not adapter.restore_into(view, session)
+    assert parsed == []
+    adapter.remember_trace(view, session)
+    assert view.metadata[adapter.METADATA_KEY] == text  # left as it is, not wiped
+    assert bn.logged("warn", "is longer than Tenet Trace Explorer writes; it is left unchanged")
+    session.toggle_bookmark("x")  # nothing attached: the session only
+    adapter.remember_trace(view, session)
+    assert view.metadata[adapter.METADATA_KEY] == text and parsed == []
+
+
+def test_saved_state_is_kept_under_the_size_cap(bn, view, session, monkeypatch):
+    """State this extension did not write may be just under the cap: the least recently used other traces lose
+    their bookmarks first, then their entries; the current trace keeps all of its own."""
+    monkeypatch.setattr(adapter, "MAX_STATE_CHARS", 4000)
+    note = "n" * 300
+    others = {f"other{used}": {"path": f"/t/{used}", "slide": 0, "used": used,
+                               "bookmarks": {"format": 1, "bookmarks": [[1, note], [2, note]]}} for used in range(1, 6)}
+    saved = {"format": 1, "traces": others, "last": None}
+    assert len(json.dumps(saved)) < 4000  # readable as it is
+    adapter.save_state(view, saved)
+    session.bookmarks.add(3, "mine " + note)
+    session.bookmarks.add(4, "also " + note)
+    adapter.remember_trace(view, session)  # one more trace with long notes: past the cap
+    text = view.metadata[adapter.METADATA_KEY]
+    assert len(text) <= 4000
+    traces = adapter.load_state(view)["traces"]
+    key = session.db.source_fingerprint
+    assert traces[key]["bookmarks"] == session.bookmarks.to_json()  # all of them, with their notes
+    assert set(traces) == set(others) | {key}  # entries stay while dropping bookmarks fits
+    kept = [name for name in others if "bookmarks" in traces[name]]
+    assert kept and kept == sorted(kept, key=lambda name: others[name]["used"])[-len(kept):]  # the newest keep them
+    assert "bookmarks" not in traces["other1"]
+    # Room for the current trace only: the others go, the least recently used first.
+    alone = bn.BinaryView()
+    adapter.remember_trace(alone, session)
+    room = len(alone.metadata[adapter.METADATA_KEY]) + 10
+    monkeypatch.setattr(adapter, "MAX_STATE_CHARS", room)
+    small = {name: {"path": entry["path"], "slide": 0, "used": entry["used"]} for name, entry in others.items()}
+    adapter.save_state(view, {"format": 1, "traces": small, "last": "other5"})
+    assert len(view.metadata[adapter.METADATA_KEY]) <= room  # readable as it is
+    adapter.remember_trace(view, session)
+    assert len(view.metadata[adapter.METADATA_KEY]) <= room
+    traces = adapter.load_state(view)["traces"]
+    assert list(traces) == [key] and traces[key]["bookmarks"] == session.bookmarks.to_json()
+    assert adapter.last_trace_path(view) == "/t/frame.trace"
+    assert not bn.logged("warn")
+
+
+def test_the_current_trace_loses_only_the_notes_and_bookmarks_that_do_not_fit(bn, session, monkeypatch):
+    """When the current trace alone was past the cap, every one of its bookmarks was dropped."""
+    for step in range(10):
+        session.bookmarks.add(step, f"{step} " + "n" * 300)
+    key = session.db.source_fingerprint
+    full = session.bookmarks.to_json()["bookmarks"]
+    saving = len(json.dumps(full[0][1])) - len('""')  # what dropping one note saves
+
+    def saved(cap: int):
+        monkeypatch.setattr(adapter, "MAX_STATE_CHARS", cap)
+        bv = bn.BinaryView()
+        adapter.remember_trace(bv, session)
+        text = bv.metadata.get(adapter.METADATA_KEY)
+        if text is None:
+            return None
+        assert len(text) <= cap
+        fresh = TraceSession(session.db, AddressMap(0, [(0x400000, 0x410000)]))
+        assert adapter.restore_into(bv, fresh)
+        return [[mark.step, mark.note] for mark in fresh.bookmarks]
+
+    whole = bn.BinaryView()
+    monkeypatch.setattr(adapter, "MAX_STATE_CHARS", 1 << 30)
+    adapter.remember_trace(whole, session)
+    length = len(whole.metadata[adapter.METADATA_KEY])
+    assert saved(length) == full and not bn.logged("warn")
+    assert saved(length - 1) == full[:9] + [[9, ""]]  # one note short: the last note goes, every bookmark stays
+    assert bn.logged("warn", "the notes of the last 1 were not saved")
+    assert saved(length - saving * 3 + saving // 2) == full[:7] + [[step, ""] for step in range(7, 10)]
+    assert bn.logged("warn", "the notes of the last 3 were not saved")
+    without_notes = length - 10 * saving
+    assert saved(without_notes) == [[step, ""] for step in range(10)]
+    assert saved(without_notes - 1) == [[step, ""] for step in range(9)]  # then the last bookmarks, as few as fit
+    assert bn.logged("warn", "the last 1 and the notes of the others were not saved")
+    per_bookmark = len(json.dumps([0, ""])) + len(", ")
+    assert saved(without_notes - 4 * per_bookmark + 1) == [[step, ""] for step in range(6)]
+    assert bn.logged("warn", "the last 4 and the notes of the others were not saved")
+    assert saved(200) is None  # not even the path fits: nothing is written rather than state past the cap
+    assert bn.logged("warn", "the path of this trace is too long to save")
+
+
+def test_reload_validity_parses_the_saved_state_once_per_view(bn, view, session, monkeypatch):
+    reads = []
+    original = adapter._read_state
+    monkeypatch.setattr(adapter, "_read_state", lambda bv: reads.append(bv) or original(bv))
+    assert not adapter.has_saved_trace(view)
+    for _ in range(100):
+        assert not adapter.has_saved_trace(view)
+    assert len(reads) == 1
+    adapter.remember_trace(view, session)  # saving forgets the answer
+    reads.clear()
+    assert adapter.has_saved_trace(view) and adapter.has_saved_trace(view) and len(reads) == 1
+    raw = bn.BinaryView()
+    raw.file, raw.view_type = view.file, "Raw"  # another view of the same file has its own metadata
+    assert not adapter.has_saved_trace(raw) and adapter.has_saved_trace(view)
+
+    class Detached:
+        """No file: nothing to remember the answer by, so it is read each time."""
+
+        metadata: dict = {}
+
+        def query_metadata(self, key):
+            return self.metadata[key]
+
+    detached = Detached()
+    reads.clear()
+    assert not adapter.has_saved_trace(detached) and not adapter.has_saved_trace(detached)
+    assert len(reads) == 2
+
+
+def test_an_answer_read_while_the_state_was_saved_is_not_kept(view, session, monkeypatch):
+    memo = adapter._SAVED_TRACE
+    key = adapter._memo_key(view)
+    _, generation = memo.get(key)
+    adapter.remember_trace(view, session)  # saved meanwhile
+    memo.put(key, False, generation)  # the stale answer read before the save
+    assert memo.get(key)[0] is None and adapter.has_saved_trace(view)
+    monkeypatch.setattr(adapter, "MAX_MEMO_FILES", 2)
+    for _ in range(3):
+        adapter.has_saved_trace(type(view)())
+    assert len(memo._answers) == 2
+
+
+def test_restore_saved_reports_whether_the_slide_was_restored(view, session):
+    key = session.db.source_fingerprint
+    for damaged in ("0x0ff0000", -4, 1 << 64, 2.5, None, True):
+        view.metadata[adapter.METADATA_KEY] = json.dumps(
+            {"format": 1, "traces": {key: {"path": "/x", "slide": damaged, "used": 1,
+                                           "bookmarks": {"format": 1, "bookmarks": [[2, "kept"]]}}}, "last": key})
+        fresh = TraceSession(session.db, AddressMap(0, [(0x400000, 0x410000)]))
+        assert adapter.restore_saved(view, fresh) == (True, False)
+        assert fresh.address_map.slide == 0 and fresh.bookmarks.note(2) == "kept"  # the bookmarks still apply
+    view.metadata[adapter.METADATA_KEY] = json.dumps(
+        {"format": 1, "traces": {key: {"path": "/x", "slide": 0x2000, "used": 1}}, "last": key})
+    fresh = TraceSession(session.db, AddressMap(0, [(0x400000, 0x410000)]))
+    assert adapter.restore_saved(view, fresh) == (True, True) and fresh.address_map.slide == 0x2000
+    view.metadata.clear()
+    assert adapter.restore_saved(view, fresh) == (False, False)
+
+
+def test_run_on_main_thread(bn, monkeypatch):
+    seen = []
+    assert adapter.run_on_main_thread(lambda value: seen.append(bn.is_main_thread()) or value * 2, 21) == 42
+    assert seen == [True] and bn.main_thread_calls == []  # already on the main thread: run in place
+    bn.set_main_thread(False)
+    assert adapter.run_on_main_thread(lambda: seen.append(bn.is_main_thread()) or "done") == "done"
+    assert seen == [True, True] and len(bn.main_thread_calls) == 1 and not bn.is_main_thread()
+
+    def broken():
+        raise KeyError("raised on the main thread")
+
+    with pytest.raises(KeyError, match="raised on the main thread"):
+        adapter.run_on_main_thread(broken)
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", lambda func: None)  # never ran
+    with pytest.raises(RuntimeError, match="did not run"):
+        adapter.run_on_main_thread(lambda: 1)
+
+
+def test_is_main_thread_and_posting(bn, monkeypatch):
+    assert adapter.is_main_thread()
+    bn.set_main_thread(False)
+    assert not adapter.is_main_thread()
+
+    def broken():
+        raise RuntimeError("no core")
+
+    monkeypatch.setattr(bn, "is_main_thread", broken)
+    assert adapter.is_main_thread()  # cannot tell: assume the caller knows best
+    monkeypatch.undo()
+    ran = []
+    adapter.post_to_main_thread(lambda: ran.append(bn.is_main_thread()))
+    assert ran == [True]
+
+    def failing():
+        raise ValueError("widget gone")
+
+    adapter.post_to_main_thread(failing)
+    assert bn.logged("error", "a trace view failed to update")
 
 
 def test_logging_goes_to_the_named_logger(bn):

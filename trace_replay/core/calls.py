@@ -16,9 +16,13 @@ Without disassembling, a call is recognised from what the trace shows it did:
   return) is not a call.
 
 Stepping over a call goes to the first later step that runs the return address with
-the stack pointer back at its value before the call.  Stepping backwards over a return
-finds the call it returns from the same way, in reverse.  Both searches take a
-``cancelled()`` callback, passed on to every trace query they make.
+the stack pointer back at its value before the call.  On x86 a callee may also pop its
+arguments (``ret N``: stdcall, thiscall, fastcall, every 32-bit Windows API), so there the
+stack pointer may come back up to 65,535 bytes higher; a deeper (recursive) return of the
+same address has a lower one.  Stepping backwards over a return finds the call it returns
+from the same way, in reverse, taking the return address's slot from what the return
+read.  Both searches take a ``cancelled()`` callback, passed on to every trace query they
+make.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Callable, Optional
 
 from .arch import LINK_CALLS
-from .parser import WRITE
+from .parser import READ, WRITE
 
 if TYPE_CHECKING:  # pragma: no cover
     from .tracedb import TraceDB
@@ -35,6 +39,21 @@ __all__ = ("MAX_CANDIDATES", "call_return", "return_from", "step_over_backward",
 
 MAX_CANDIDATES = 4096
 """Executions of a return address (or call site) examined before giving up."""
+MAX_POPPED = 0xFFFF
+"""The most argument bytes an x86 ``ret N`` pops besides the return address (N is 16 bits)."""
+
+
+def _pops(db: "TraceDB", sp_at_call: int, sp_after: Optional[int]) -> bool:
+    """Whether ``sp_after`` is the stack pointer after a return to a call made at ``sp_at_call``.
+
+    Equal for link-register calls; for x86 the callee may have popped up to
+    :data:`MAX_POPPED` bytes of arguments (``ret N``).
+    """
+    if sp_after is None:
+        return False
+    if db.arch.call_convention == LINK_CALLS:
+        return sp_after == sp_at_call
+    return (sp_after - sp_at_call) & ((1 << (8 * db.arch.pointer_size)) - 1) <= MAX_POPPED
 
 
 def _sp(db: "TraceDB", step: int) -> Optional[int]:
@@ -106,7 +125,7 @@ def step_over_forward(db: "TraceDB", step: int, cancelled: Optional[Callable[[],
         candidate = db.next_execution(target, candidate, cancelled)  # type: ignore[arg-type]
         if candidate is None:
             break
-        if _sp(db, candidate) == sp:
+        if _pops(db, sp, _sp(db, candidate)):
             return candidate
     return step + 1
 
@@ -116,7 +135,8 @@ def return_from(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]
 
     The previous instruction must have jumped to ``pc(step)``, and a call recognised by
     :func:`call_return` must name that address as its return address with the same
-    stack pointer.
+    stack pointer (on x86: the stack pointer just above the slot the return read the
+    address from, at most :data:`MAX_POPPED` bytes below the current one).
     """
     if not 1 <= step < db.step_count:
         return None
@@ -148,16 +168,34 @@ def return_from(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]
                 pending[distance] = following
         return None
     size = db.arch.pointer_size
-    slot = (sp - size) & ((1 << (8 * size)) - 1)
+    mask = (1 << (8 * size)) - 1
+    slot = _return_slot(db, step - 1, pc, sp)
+    sp_at_call = (slot + size) & mask
     before = step - 1
     for _ in range(MAX_CANDIDATES):
         candidate = db.prev_access(slot, before, WRITE, size, cancelled)
         if candidate is None:
             return None
-        if call_return(db, candidate, cancelled) == (pc, sp):
+        if call_return(db, candidate, cancelled) == (pc, sp_at_call):
             return candidate
         before = candidate
     return None
+
+
+def _return_slot(db: "TraceDB", step: int, pc: int, sp: int) -> int:
+    """Where the return at ``step`` read the return address ``pc`` from (x86).
+
+    A ``ret N`` reads it N bytes below ``sp - pointer size``: the trace's read of a
+    pointer holding ``pc``, no more than :data:`MAX_POPPED` bytes below, says where.
+    Without such a read (a tracer that logs none) it is a plain ``ret``: ``sp - pointer size``.
+    """
+    size = db.arch.pointer_size
+    mask = (1 << (8 * size)) - 1
+    for access in db.accesses(step):
+        if (access.kind & READ and access.length == size and int.from_bytes(access.data, "little") == pc
+                and (sp - access.address - size) & mask <= MAX_POPPED):
+            return access.address
+    return (sp - size) & mask
 
 
 def step_over_backward(db: "TraceDB", step: int, cancelled: Optional[Callable[[], bool]] = None) -> int:

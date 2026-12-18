@@ -36,7 +36,7 @@ from .model import INFERRED, KNOWN, Access, Density, MemorySnapshot, RegisterSta
 from .pageindex import PageIndex
 from .parser import MAX_VALUE, READ, READ_WRITE, WRITE
 from .segment import LINE_SHIFT, MAX_SEGMENT_BLOB_BYTES, PAGE_SHIFT, SegmentData, decode_segment, page_line_masks
-from .store import U32, U64, BlobRef, CacheReader
+from .store import MAX_TABLE_BYTES, U32, U64, BlobRef, CacheReader
 
 __all__ = ("DEFAULT_CACHE_BYTES", "MAX_MEMORY_WINDOW", "MAX_SEGMENT_BLOB_BYTES", "TraceDB")
 
@@ -57,11 +57,6 @@ a decoded segment per candidate on every query."""
 PAGE_BYTES = 1 << PAGE_SHIFT
 _UNSET_DIGITS = bytes([0x31] + [0x30] * 255)
 """A translation table: a flag of 0 becomes the digit 1, anything else the digit 0."""
-TABLE_ALLOWANCE = 64 << 20
-TABLE_EXPANSION = 64
-"""The tables loaded on opening may decompress to at most ``TABLE_ALLOWANCE`` plus this
-many times the cache data: far more than an index ever needs, but a crafted table of
-contents cannot make a small file inflate gigabytes."""
 _REGISTER_NAME_LIMIT = 64
 
 
@@ -115,8 +110,21 @@ class TraceDB:
         self._cache_bytes = 0
         self._cache_limit = max(1, cache_bytes)
         self._touched: OrderedDict = OrderedDict()
+        self._scanning = threading.local()
+        """``active`` while this thread runs :meth:`_scan_segment`."""
+        self.transient_decodes = 0
+        """Segments decoded for a scan and dropped because the cache was full (for tests and diagnostics)."""
         self._closed = False
         """Set by :meth:`close`: a query still running then ends with :class:`Cancelled`."""
+        try:
+            self._load(reader)
+        except MemoryError:
+            # A table that passed every check can still be too large for this machine: the
+            # cache is then unusable (and the trace is indexed again), not a crash.
+            raise CacheError("the cache tables do not fit in memory") from None
+
+    def _load(self, reader: CacheReader) -> None:
+        """Check the table of contents and load the tables (:class:`CacheError` when anything is off)."""
         toc = reader.toc
         registers = toc.get("registers")
         if (not isinstance(registers, list) or not 0 < len(registers) <= _REGISTER_NAME_LIMIT
@@ -129,6 +137,9 @@ class TraceDB:
         self.sp_index = self.register_names.index(self.arch.sp) if self.arch.sp in self.register_names else -1
         self.step_count = _checked_int(toc.get("steps"), "step count", 1)
         self.pc_known_from = _checked_int(toc.get("pc_known_from"), "first program counter", 0, self.step_count - 1)
+        self.snapshot_accesses = _checked_int(toc.get("snapshot_accesses", 0), "first-line memory count")
+        """The leading accesses of step 0 that are the memory shown on the first line (0 in a
+        cache written by an earlier release, which did not record it)."""
         self.segment_count = _checked_int(toc.get("segments"), "segment count", 1, self.step_count)
         segment_steps = _checked_int(toc.get("segment_steps"), "segment size", 1, 1 << 20)
         stats = TraceStats.from_json(toc.get("stats"))
@@ -152,14 +163,17 @@ class TraceDB:
         segments, nregs = self.segment_count, len(self.register_names)
         if segments * MIN_BLOB_BYTES > reader.data_end:
             raise CacheError("the cache names more segments than the file can hold")
-        budget = [TABLE_ALLOWANCE + TABLE_EXPANSION * reader.data_end]
+        # A fixed budget, not one that grows with the file: padding between blobs must not let a
+        # small crafted cache inflate hundreds of megabytes (the indexer keeps to the same limit).
+        budget = [MAX_TABLE_BYTES]
 
         def load(name: str, typecode: str, count: int) -> array:
             if name not in arrays:
                 raise CacheError(f"the cache lacks the {name} table")
             budget[0] -= count * array(typecode).itemsize
             if budget[0] < 0:
-                raise CacheError("the cache tables are larger than the file can account for")
+                raise CacheError(f"the cache tables are larger than the file can account for "
+                                 f"(more than {MAX_TABLE_BYTES:,} bytes)")
             return reader.array(arrays[name], typecode, count, name.replace("_", " ") + " table")
 
         self._seg_first = load("seg_first", U64, segments)
@@ -245,25 +259,52 @@ class TraceDB:
         return self._seg_first[number], self._seg_steps[number]
 
     def _segment(self, number: int) -> SegmentData:
+        """Segment ``number``, from the cache or decoded.
+
+        Inside :meth:`_scan_segment` (on this thread) a segment that is not cached yet is
+        cached behind all the others, so it is the first to go when room is needed.
+        """
         with self._lock:
             if self._closed:
                 raise Cancelled("the trace was closed")
             data = self._cache.get(number)
-            if data is not None:
+            cached = data is not None
+            if cached:
                 self._cache.move_to_end(number)
             else:
                 ref = BlobRef(self._seg_offset[number], self._seg_length[number], self._seg_size[number])
                 raw = self._reader.blob(ref, f"segment {number}")
                 data = decode_segment(raw, number, self._seg_first[number], self._seg_steps[number],
                                       len(self.register_names), self.pc_index)
-                self._cache[number] = data
             # The segment handed out last has usually just built a lookup table: count it
             # now, so a search over many segments does not keep them all at their decoded size.
             recent, self._recent = self._recent, number
             if recent is not None and recent != number and recent in self._cache:
                 self._account(recent, self._cache[recent])
+            if not cached:
+                self._cache[number] = data
+                if getattr(self._scanning, "active", False):
+                    self._cache.move_to_end(number, last=False)
             self._account(number, data)
+            if number not in self._cache:
+                self.transient_decodes += 1  # a scanned segment there was no room for: used once and dropped
             return data
+
+    def _scan_segment(self, number: int) -> SegmentData:
+        """Segment ``number`` for a scan that looks at many segments once.
+
+        The scans behind a redraw (timeline markers, the memory view) must not push the
+        segments being worked with out of the cache: a segment they decode is cached as the
+        least recently used one, so it stays only while there is room (a scan repeated on
+        the next redraw then finds the same segments cached) and is otherwise dropped after
+        use, never evicting another.
+        """
+        scanning = self._scanning
+        scanning.active = True
+        try:
+            return self._segment(number)
+        finally:
+            scanning.active = False
 
     def _account(self, number: int, data: SegmentData) -> None:
         """Count what segment ``number`` holds now (its lookup tables are built lazily) and evict the oldest.
@@ -527,7 +568,12 @@ class TraceDB:
                     written[position] = 1
                     after[position] = content[byte - base]
         missing = length
-        for index in range(first, last):
+        # Step 0's leading accesses may be the memory shown on the first line, before any
+        # instruction ran: those bytes are known at step 0 even where instruction 0 writes them.
+        snapshot = first + (min(self.snapshot_accesses, last - first) if step == 0 else 0)
+        for index in range(first, snapshot):
+            missing -= self._fill(current, index, address, end, values, known, None, KNOWN)
+        for index in range(snapshot, last):
             if current.akind[index] != READ:
                 continue
             missing -= self._fill(current, index, address, end, values, known, written, KNOWN)
@@ -561,7 +607,7 @@ class TraceDB:
                 return False, missing
             if self._untouched(number, unknown):
                 continue
-            data = current if number == current_seg else self._segment(number)
+            data = current if number == current_seg else self._scan_segment(number)
             if not self._touches(number, data, unknown):
                 continue
             limit = offset if number == current_seg else data.count
@@ -710,7 +756,7 @@ class TraceDB:
                 return False
             if self._untouched(number, open_bytes):
                 continue
-            data = current if number == current_seg else self._segment(number)
+            data = current if number == current_seg else self._scan_segment(number)
             if not self._touches(number, data, open_bytes):
                 continue
             floor = offset if number == current_seg else -1
@@ -779,7 +825,7 @@ class TraceDB:
                 self._mark_segment(counts, number, buckets)
             return Density(tuple(counts), False)
         for number in segments:
-            data = self._segment(number)
+            data = self._scan_segment(number)
             for offset in data.pc_offsets(address):
                 if data.first + offset >= self.pc_known_from:
                     counts[self._bucket(data.first + offset, buckets)] += 1
@@ -806,7 +852,7 @@ class TraceDB:
             return Density(tuple(counts), False)
         end = address + length
         for number in sorted(segments):
-            data = self._segment(number)
+            data = self._scan_segment(number)
             seen = set()
             for index in self._indices(data, pages):
                 if not data.akind[index] & kinds:

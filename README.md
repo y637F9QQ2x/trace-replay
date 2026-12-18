@@ -99,7 +99,7 @@ in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybin
 | Command | What it does |
 | --- | --- |
 | Load Trace... | Loads a trace (plain text or gzip-compressed) for this binary in the background and opens it in the sidebar. |
-| Reload Last Trace | Shows the path of the trace this database used last time and loads it again once you confirm. A network or device path saved in the database (`\\host\share\...`) is refused: open such a trace with Load Trace... |
+| Reload Last Trace | Shows the path of the trace this database used last time and loads it again once you confirm. Only a local absolute path is reloaded (a drive path such as `C:\traces\run.log` on Windows, a path from `/` elsewhere): a network, device or relative path saved in the database (`\\host\share\...`, `\??\UNC\host\share\...`) is refused before anything is opened; open such a trace with Load Trace... |
 | Close Trace | Closes the trace of this binary and removes the highlight. |
 | Trace Summary | Reports the architecture, step and access counts, the mapping onto the binary, the most executed pages, the bookmarks and any lines that could not be read. |
 | Go to Step... | Moves to a step number. |
@@ -165,10 +165,15 @@ taken as they are and the log says that the load address was not inferred;
 Code outside the binary (shared libraries, the kernel) has no counterpart in the view:
 the view does not move while the trace runs there, and the timeline shades it. The
 memory view and the address prompts use trace (run-time) addresses; a symbol of the
-binary typed into them is converted to its run-time address.
+binary typed into them is converted to its run-time address. A name that is also a hex
+number (`add`, `_add`, `face`) is read as the binary's symbol when it has one; write
+`0x` in front for the number.
 
 The offset and the bookmarks are saved in the database, per trace, and restored when the
-same trace is loaded again.
+same trace is loaded again (an offset that cannot be read is worked out again instead).
+At most 32 traces are kept per database (the least recently used go first), each with at
+most 10,000 bookmarks whose notes hold up to 500 characters. Saved state longer than that
+can make (about 1.9 GB) was not written by this extension: it is neither read nor replaced.
 
 ## Large traces
 
@@ -197,16 +202,24 @@ while indexing 3 million lines stayed under 2 MB (`TRACE_REPLAY_PERF=1` runs tha
 benchmark). Traces with long lines and many large memory accesses index more slowly.
 
 Damaged or hostile input has hard limits. Lines over 64 MiB are skipped, and at most
-65,536 fields of a line are read (the rest is skipped and counted); a long line is split
-one field at a time. Register names beyond the 64 kept are not remembered, at most
-16,384 fields or 8 MiB of memory data are held while the architecture is being
+65,536 fields of a line are read (the rest is skipped and counted), or 262,144 counting
+empty ones; a long line is split one field at a time. A gzip file is read a piece at a
+time (so loading it can be cancelled anywhere), with header fields of at most 64 KiB and
+at most 1,024 empty members in a row. Register names beyond the 64 kept are not
+remembered, at most 16,384 fields or 8 MiB of memory data are held while the
+architecture is being
 detected, and a segment is closed by its encoded size (register changes and access
 records included), not only by its step count. The page index costs a few dozen bytes
 per (segment, page) pair while reading and about a hundred more per distinct page at the
 end, so a trace that touches more than 16,777,216 (segment, page) pairs is refused with
 an error instead of running out of memory. A cache file is checked before anything in
 it is decompressed: its table of contents may hold at most 1 MiB, a segment at most
-256 MiB and no more steps than the segment size it was written with.
+256 MiB and no more steps than the segment size it was written with, each table at most
+256 MiB and all the tables loaded on opening at most 512 MiB together (a trace that would
+need more is refused while it is indexed). A cache found beside a trace is compared with
+that trace from its table of contents alone, before any table is decompressed, and one
+that does not fit, is damaged or does not fit in memory is replaced by indexing the trace
+again.
 
 ## Trace format details
 
@@ -296,13 +309,16 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   it; it runs as a cancellable background task.
 * Call-level navigation recognises calls from their effects (a pushed return address on
   x86/x86-64, a new link register value on ARM/AArch64) and returns by the stack pointer
-  coming back; unusual control flow (exceptions, `longjmp`, tail calls into code that
-  never returns) falls back to single steps.
+  coming back (on x86/x86-64 up to 65,535 bytes higher, for a callee that pops its
+  arguments with `ret N`; stepping back over such a return needs the trace to log the
+  return address the `ret` read); unusual control flow (exceptions, `longjmp`, tail calls
+  into code that never returns) falls back to single steps.
 * One trace per binary view, one thread per trace; the `.tt` files Tenet's IDA plugin
   writes are not read (load the text trace instead).
 * For traces longer than 32,768 steps the timeline shades library code per segment of
   4,096 steps rather than per step; run markers for an instruction that runs in more than
-  64 segments are drawn per segment.
+  8 segments (and access markers for memory touched in more than 8) are drawn per
+  segment, since the sidebar redraws them on every step.
 
 ## Prior art
 
@@ -345,9 +361,10 @@ streaming indexer and its segments and page index (`indexer`, `segment`, `pagein
 the cache container (`store`), queries (`tracedb`), cache reuse (`loader`), rebasing
 (`rebase`), call-level navigation (`calls`) and the session the views are built from
 (`session`). The core reads and writes only the file objects it is handed;
-`trace_replay/files.py` opens trace and cache files and writes new caches (its only
-file deletion removes the unfinished cache file it has just created, when indexing fails
-or is cancelled).
+`trace_replay/files.py` opens trace and cache files and writes new caches (it deletes
+only the unfinished `.partial` cache file it has just created: when indexing fails or is
+cancelled, and on Windows, when the finished file cannot replace a cache that is still
+open, it is used from that file and the system deletes it once the trace is closed).
 `trace_replay/bn_adapter.py` translates between Binary Ninja and the core,
 `trace_replay/plugin.py` registers the settings and commands, and
 `trace_replay/sidebar.py` draws the sidebar (it is imported only when Binary Ninja runs
@@ -375,7 +392,7 @@ only the self-contained ones:
 
 | Variable | Effect |
 | --- | --- |
-| `TRACE_REPLAY_PERF=1` | Runs the multi-million-line indexing and query benchmark (wall-clock bounds). |
+| `TRACE_REPLAY_PERF=1` | Runs the multi-million-line indexing and query benchmark, and checks the wall-clock bound of the saved-state pruning test (`test_pruning_crafted_state_is_linear`); by default that test checks the work it does, not the time. |
 | `TRACE_REPLAY_PERF_STEPS` | Number of lines for that benchmark (default 3,000,000). |
 | `BN_API_PATH` | Directory containing the `binaryninja` package to check the fake API against (otherwise the usual install locations are searched). |
 | `PYSIDE6_STUBS` | Directory of PySide6 type stubs to check the fake PySide6 against. |

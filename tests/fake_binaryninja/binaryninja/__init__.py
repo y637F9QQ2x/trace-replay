@@ -152,16 +152,31 @@ def core_ui_enabled() -> bool:
 
 
 main_thread_calls: list = []
+"""Every function handed to ``execute_on_main_thread`` (``_and_wait``), in order."""
+
+
+def set_main_thread(value: bool) -> None:
+    """Test hook: what ``is_main_thread()`` returns outside of ``execute_on_main_thread`` calls."""
+    _state["main_thread"] = bool(value)
+
+
+def _run_on_main_thread(func: Callable[[], Any]) -> None:
+    """Run ``func`` at once, with ``is_main_thread()`` true while it runs (as the real main thread would)."""
+    main_thread_calls.append(func)
+    previous = _state["main_thread"]
+    _state["main_thread"] = True
+    try:
+        func()
+    finally:
+        _state["main_thread"] = previous
 
 
 def execute_on_main_thread(func: Callable[[], Any]) -> None:
-    main_thread_calls.append(func)
-    func()
+    _run_on_main_thread(func)
 
 
 def execute_on_main_thread_and_wait(func: Callable[[], Any]) -> None:
-    main_thread_calls.append(func)
-    func()
+    _run_on_main_thread(func)
 
 
 def is_main_thread() -> bool:
@@ -529,6 +544,17 @@ class FakeFunction:
         return self.auto_highlights.get(addr, HighlightStandardColor.NoHighlightColor)
 
 
+class FakeSymbol:
+    """What ``get_symbols_by_name`` returns: a name and an address."""
+
+    def __init__(self, name: str, address: int) -> None:
+        self.name = name
+        self.address = address
+
+    def __repr__(self) -> str:
+        return f"<Symbol: {self.name!r} @ {self.address:#x}>"
+
+
 class FakeBinaryView:
     """A view with segments, functions, instruction lengths, symbols and metadata (no bytes)."""
 
@@ -542,6 +568,7 @@ class FakeBinaryView:
             FakeSegment(start, length, SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable)]
         self.file = FakeFileMetadata(filename)
         self.view = "Graph:ELF"
+        self.view_type = "ELF"
         self.functions: list = []
         self.metadata: dict = {}
         self.navigations: list = []
@@ -576,6 +603,12 @@ class FakeBinaryView:
         self.navigations.append((view_name, offset))
         return True
 
+    def get_symbols_by_name(self, name: str, namespace: Any = None, ordered_filter: Any = None) -> list:
+        """The symbols called exactly ``name`` (from the ``symbols`` the view was made with)."""
+        if name not in self.symbols_by_name:
+            return []
+        return [FakeSymbol(name, self.symbols_by_name[name])]
+
     def parse_expression(self, expression: str, here: int = 0) -> int:
         text = expression.strip()
         match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_.]*)\s*(?:([+-])\s*(?:0x)?([0-9a-fA-F]+))?", text)
@@ -603,6 +636,7 @@ class FakeBinaryView:
 
 
 BinaryView = FakeBinaryView
+Symbol = FakeSymbol
 Function = FakeFunction
 Segment = FakeSegment
 FileMetadata = FakeFileMetadata

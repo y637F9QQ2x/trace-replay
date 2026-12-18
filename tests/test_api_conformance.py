@@ -118,6 +118,7 @@ FUNCTIONS = [
     ("binaryview", "BinaryView.get_functions_containing", fake.FakeBinaryView.get_functions_containing),
     ("binaryview", "BinaryView.get_instruction_length", fake.FakeBinaryView.get_instruction_length),
     ("binaryview", "BinaryView.parse_expression", fake.FakeBinaryView.parse_expression),
+    ("binaryview", "BinaryView.get_symbols_by_name", fake.FakeBinaryView.get_symbols_by_name),
     ("binaryview", "BinaryView.store_metadata", fake.FakeBinaryView.store_metadata),
     ("binaryview", "BinaryView.query_metadata", fake.FakeBinaryView.query_metadata),
     ("binaryview", "BinaryView.remove_metadata", fake.FakeBinaryView.remove_metadata),
@@ -138,6 +139,7 @@ def test_fake_functions_match_real_parameters(module, qualname, fake_object):
 # (real module, qualified name of a property): attributes the plugin reads.
 PROPERTIES = [
     ("binaryview", "BinaryView.view"),
+    ("binaryview", "BinaryView.view_type"),
     ("binaryview", "BinaryView.segments"),
     ("binaryview", "BinaryView.start"),
     ("binaryview", "BinaryView.end"),
@@ -147,6 +149,7 @@ PROPERTIES = [
     ("binaryview", "Segment.start"),
     ("binaryview", "Segment.end"),
     ("filemetadata", "FileMetadata.session_id"),
+    ("types", "CoreSymbol.address"),
     ("function", "Function.arch"),
     ("plugin", "BackgroundTask.progress"),
     ("plugin", "BackgroundTask.cancelled"),

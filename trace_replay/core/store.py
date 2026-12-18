@@ -29,6 +29,7 @@ from .errors import CacheError
 __all__ = (
     "FORMAT_VERSION",
     "MAX_BLOB_BYTES",
+    "MAX_TABLE_BYTES",
     "U32",
     "U64",
     "U8",
@@ -37,6 +38,7 @@ __all__ = (
     "CacheWriter",
     "array_from_le",
     "array_to_le",
+    "packed_bound",
 )
 
 MAGIC = b"TRREPLAY"
@@ -47,7 +49,15 @@ TRAILER = struct.Struct("<8sQII")
 MAX_TOC_BYTES = 1 << 20
 """A written table of contents is a few kilobytes (the arrays are blobs, at most 64 register
 names and 1,000 warnings are kept): a larger one is refused before it is parsed."""
-MAX_BLOB_BYTES = 1 << 30
+MAX_BLOB_BYTES = 256 << 20
+"""The largest decompressed blob (one segment or one table) a cache may hold; the indexer
+refuses a trace that would need a larger one."""
+MAX_TABLE_BYTES = 512 << 20
+"""The most bytes all the tables a cache loads on opening (segment table, checkpoints, page
+indexes) may decompress to together.  The indexer refuses a trace whose tables would need
+more, and a reader refuses a cache that claims more, whatever the size of the file: zero
+padding between blobs cannot raise the limit."""
+PACKED_MARGIN = 1024
 U8 = "B"
 U32 = "I" if array("I").itemsize == 4 else "L"
 U64 = "Q"
@@ -65,6 +75,17 @@ class BlobRef(NamedTuple):
         return [self.offset, self.length, self.size]
 
 
+def packed_bound(size: int) -> int:
+    """The most bytes the zlib stream of ``size`` bytes may take.
+
+    zlib's own bound (``compressBound``) adds about 0.03%; zlib-ng's fastest level adds an
+    eighth, so that is allowed too, plus a margin for the stream header and block headers.
+    A recorded compressed length past this cannot belong to a blob of ``size`` bytes, so
+    it is refused before anything is read.
+    """
+    return size + (size >> 3) + PACKED_MARGIN
+
+
 def array_to_le(values: array) -> bytes:
     """The bytes of ``values`` in little-endian order."""
     if _BIG_ENDIAN and values.itemsize > 1:  # pragma: no cover - little-endian test machines
@@ -78,7 +99,10 @@ def array_from_le(typecode: str, data: bytes) -> array:
     values = array(typecode)
     if len(data) % values.itemsize:
         raise CacheError(f"an array of {len(data)} bytes does not hold whole {values.itemsize}-byte items")
-    values.frombytes(data)
+    try:
+        values.frombytes(data)
+    except MemoryError:
+        raise CacheError(f"an array of {len(data):,} bytes does not fit in memory") from None
     if _BIG_ENDIAN and values.itemsize > 1:  # pragma: no cover - little-endian test machines
         values.byteswap()
     return values
@@ -129,6 +153,8 @@ def _inflate(packed: bytes, size: int, what: str) -> bytes:
         raw = decompressor.decompress(packed, size + 1)
     except zlib.error as exc:
         raise CacheError(f"the {what} is corrupt: {exc}") from None
+    except MemoryError:
+        raise CacheError(f"the {what} ({size:,} bytes) does not fit in memory") from None
     if len(raw) != size or not decompressor.eof or decompressor.unused_data:
         raise CacheError(f"the {what} does not decompress to the recorded {size} bytes")
     return raw
@@ -164,6 +190,9 @@ class CacheReader:
             raise CacheError("the cache is incomplete (it was not finished writing)")
         if toc_offset < HEADER.size or toc_offset + toc_length > self.file_size - TRAILER.size or not toc_length:
             raise CacheError("the cache table of contents lies outside the file")
+        if toc_length > packed_bound(MAX_TOC_BYTES):
+            # checked before reading: a crafted trailer must not make the reader load gigabytes
+            raise CacheError("the cache table of contents is too large")
         packed = self._read(toc_offset, toc_length)
         if zlib.crc32(packed) != toc_crc:
             raise CacheError("the cache table of contents is corrupt (checksum mismatch)")
@@ -189,8 +218,10 @@ class CacheReader:
             try:
                 self._source.seek(offset)
                 data = self._source.read(length)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, OverflowError) as exc:
                 raise CacheError(f"the cache cannot be read: {exc}") from None
+            except MemoryError:
+                raise CacheError(f"the cache cannot be read: {length:,} bytes do not fit in memory") from None
         if len(data) != length:
             raise CacheError("the cache file is truncated")
         return data
@@ -204,6 +235,8 @@ class CacheReader:
             raise CacheError(f"the {what} lies outside the cache data")
         if not 0 <= ref.size <= MAX_BLOB_BYTES:
             raise CacheError(f"the {what} has an implausible size")
+        if ref.length > packed_bound(ref.size):
+            raise CacheError(f"the {what} takes more of the file than its recorded size can need")
         return ref
 
     def blob(self, ref: BlobRef, what: str = "blob") -> bytes:

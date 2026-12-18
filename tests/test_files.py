@@ -325,6 +325,58 @@ def test_a_different_architecture_choice_is_indexed_again(trace):
     db.close()
 
 
+def test_a_planted_cache_is_compared_with_the_trace_before_any_table_is_loaded(trace, tmp_path, monkeypatch):
+    """A cache someone put beside the trace used to be fully inflated before it was found not to fit."""
+    other = tmp_path / "other.trace"
+    other.write_text(fixture_text("x64_wtf.trace"))
+    cache = str(trace) + CACHE_SUFFIX
+    build_cache_file(str(other), cache)  # a valid cache, of another trace
+    with open(cache, "rb") as handle:
+        planted = read_toc(handle.read())[0]["source"]["fingerprint"]
+    opened = []
+    original = files.TraceDB.__init__
+
+    def recording(self, reader, *args, **kwargs):
+        opened.append(reader.toc["source"]["fingerprint"])
+        original(self, reader, *args, **kwargs)
+
+    monkeypatch.setattr(files.TraceDB, "__init__", recording)
+    db, reused = load_trace(str(trace), cache)
+    assert not reused and db.step_count == 21
+    assert planted not in opened and len(opened) == 1  # only the cache built for this trace was loaded
+    db.close()
+    opened.clear()
+    db, reused = load_trace(str(trace), cache)
+    assert reused and opened == [db.source_fingerprint]
+    db.close()
+
+
+def test_a_cache_too_large_for_memory_is_indexed_again(trace, monkeypatch):
+    cache = str(trace) + CACHE_SUFFIX
+    load_trace(str(trace), cache)[0].close()
+    original = files.TraceDB._load
+    failures = iter([MemoryError()])
+
+    def exhausted(self, reader):
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        original(self, reader)
+
+    monkeypatch.setattr(files.TraceDB, "_load", exhausted)
+    db, reused = load_trace(str(trace), cache)  # the MemoryError is a CacheError: indexed again, not a failure
+    assert not reused and db.step_count == 21
+    db.close()
+
+
+def test_an_unreadable_trace_beside_a_cache_is_reported_by_indexing(trace, monkeypatch):
+    cache = str(trace) + CACHE_SUFFIX
+    load_trace(str(trace), cache)[0].close()
+    trace.write_bytes(b"\x1f\x8b" + b"\x00" * 64)  # a damaged gzip header: the cache is not reused
+    with pytest.raises(ParseError, match="cannot be read"):
+        load_trace(str(trace), cache)
+
+
 def test_a_corrupt_cache_is_replaced(trace):
     cache = trace.parent / ("run.trace" + CACHE_SUFFIX)
     cache.write_bytes(b"garbage" * 10)

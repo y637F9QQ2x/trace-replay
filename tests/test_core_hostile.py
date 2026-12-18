@@ -228,6 +228,92 @@ def test_a_table_is_size_checked_before_it_is_decompressed(monkeypatch):
     assert calls == []
 
 
+def _padded_cache(segments: int, padding: int, mutate) -> bytes:
+    """A cache for a 64-register trace whose table of contents claims ``segments`` one-step segments.
+
+    The segment tables point at zero blobs of the right size and ``padding`` zero bytes
+    follow them, so the file is a few megabytes: zero padding between blobs used to raise
+    the reader's table budget with the file size.
+    """
+    names = ",".join(f"n{index}=0x{index:x}" for index in range(62))
+    raw = cache_bytes(f"{names},pc=0x1000,sp=0x8000\npc=0x1004\npc=0x1008\n")
+    toc, offset = read_toc(raw)
+    assert len(toc["registers"]) == 64
+    # A consistent segment table: one step each, every segment an empty blob at the file's start.
+    tables = {
+        "seg_first": array(store.U64, range(segments)),
+        "seg_steps": array(store.U32, [1]) * segments,
+        "seg_offset": array(store.U64, [16]) * segments,
+        "seg_length": array(store.U64, [8]) * segments,
+        "seg_size": array(store.U32, [0]) * segments,
+        "checkpoint_known": array(store.U64, [0]) * segments,
+    }
+    if segments <= 4096:  # the checkpoint table (64 registers per segment) is built only when it is small
+        tables["checkpoints"] = array(store.U64, [0]) * (64 * segments)
+    data = raw[:offset]
+    for name, values in tables.items():
+        raw_table = array_to_le(values)
+        packed_table = zlib.compress(raw_table, 9)
+        toc["arrays"][name] = [len(data), len(packed_table), len(raw_table)]
+        data += packed_table
+    data += bytes(padding)
+    toc.update(segments=segments, steps=segments, segment_steps=1, pc_known_from=0)
+    wide_ref = toc["arrays"]["checkpoint_known"]
+    mutate(toc, wide_ref)
+    packed = zlib.compress(json.dumps(toc).encode("utf-8"))
+    return data + packed + struct.pack("<8sQII", b"TRRTOC01", len(data), len(packed), zlib.crc32(packed))
+
+
+def test_a_small_padded_cache_cannot_inflate_a_huge_table(monkeypatch):
+    """A 5 MB cache of 614,400 one-step segments claimed a 300 MiB checkpoint table, and the reader
+    inflated it (1 GiB from 17 MB), before the cache was even compared with its trace."""
+    segments = 614_400
+    inflated = []
+    original = store._inflate
+    monkeypatch.setattr(store, "_inflate", lambda packed, size, what: inflated.append(size) or original(packed, size, what))
+
+    def checkpoints(toc, wide_ref):
+        toc["arrays"]["checkpoints"] = [wide_ref[0], wide_ref[1], segments * 64 * 8]  # 314,572,800 bytes
+
+    raw = _padded_cache(segments, 6 << 20, checkpoints)
+    assert len(raw) < 12 << 20
+    with pytest.raises(CacheError, match="implausible size"):
+        TraceDB.from_file(io.BytesIO(raw))
+    assert inflated and max(inflated) <= store.MAX_BLOB_BYTES and sum(inflated) < 64 << 20
+    assert store.MAX_BLOB_BYTES == 256 << 20
+
+
+def test_the_tables_of_a_cache_have_a_fixed_budget_whatever_the_padding(monkeypatch):
+    """8 MiB of padding used to allow 64 MiB + 64 x 8 MiB of tables: the budget is MAX_TABLE_BYTES, refused first."""
+    inflated = []
+    original = store._inflate
+    monkeypatch.setattr(store, "_inflate", lambda packed, size, what: inflated.append(size) or original(packed, size, what))
+
+    def huge_index(toc, wide_ref):
+        toc["index"]["exec_entries"] = (530 << 20) // 4  # a 530 MiB table of segment numbers
+
+    raw = _padded_cache(1024, 8 << 20, huge_index)
+    assert 64 + 64 * (len(raw) >> 20) > 530  # what the old budget allowed for this file
+    with pytest.raises(CacheError, match="larger than the file can account for"):
+        TraceDB.from_file(io.BytesIO(raw))
+    assert max(inflated) <= 8 * 64 * 1024  # only the small segment and checkpoint tables were read
+
+
+def test_tables_too_large_for_a_cache_are_refused_while_indexing(tmp_path, monkeypatch):
+    """The indexer stops with its own ParseError, not the writer's ValueError, and leaves no cache behind."""
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", 64)
+    trace = tmp_path / "wide.trace"
+    trace.write_text("eax=0x0,eip=0x10\n" + "".join(f"eip={0x10 + i:#x}\n" for i in range(1, 30)), encoding="ascii")
+    cache = tmp_path / "wide.trcache"
+    with pytest.raises(ParseError, match="too large to index"):
+        build_cache_file(str(trace), str(cache), IndexOptions(segment_steps=1))
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["wide.trace"]
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", store.MAX_TABLE_BYTES)
+    monkeypatch.setattr(indexer, "MAX_BLOB_BYTES", 100)
+    with pytest.raises(ParseError, match="too large to index"):
+        build_cache_file(str(trace), str(cache), IndexOptions(segment_steps=1))
+
+
 def test_a_table_of_contents_cannot_claim_more_than_the_file_holds():
     raw = cache_bytes(fixture_text("x86_frame.trace"), segment_steps=5)
 
@@ -326,6 +412,38 @@ def test_one_huge_line_is_read_up_to_the_field_limit():
     undecided = _builder()
     undecided.feed(line)
     assert any(f"more than {MAX_LINE_FIELDS} fields" in warning for warning in undecided.warnings)
+
+
+def test_a_line_of_empty_fields_is_scanned_up_to_a_bound(monkeypatch):
+    """Empty fields did not count towards MAX_LINE_FIELDS: a 64 MiB line of commas was walked one
+    empty field at a time (seconds per line, with no cancellation poll)."""
+    from trace_replay.core import parser
+    from trace_replay.core.parser import MAX_LINE_SCAN, SPLIT_WINDOW
+
+    scanned = [0]
+    original = parser._field_iterator
+
+    def counting(line):
+        for field in original(line):
+            scanned[0] += 1
+            yield field
+
+    monkeypatch.setattr(parser, "_field_iterator", counting)
+    for filler in (",", ", ", ",\t,"):
+        line = "rip=0x10," + filler * (4 * MAX_LINE_SCAN) + "rax=0x1"
+        assert len(line) > SPLIT_WINDOW
+        scanned[0] = 0
+        registers, accesses, bad = parse_line(line)
+        assert registers == [("rip", 0x10)] and accesses == [] and bad == 1  # the rest of the line counts as one
+        assert scanned[0] <= MAX_LINE_SCAN + 1, scanned[0]
+        scanned[0] = 0
+        builder = _builder(architecture="x86_64")
+        fast_registers, fast_accesses, fast_bad = builder._tokenize(line)
+        assert len(fast_registers) == 1 and fast_bad == 1 and scanned[0] <= MAX_LINE_SCAN + 1
+        assert any("fields, the rest skipped" in warning for warning in builder.warnings)
+    assert MAX_LINE_SCAN == 4 * MAX_LINE_FIELDS
+    sparse = ",".join(["rax=0x1"] + [""] * 1000) * 50  # empty fields between real ones are still read
+    assert len(parse_line(sparse)[0]) == 50 and parse_line(sparse)[2] == 0
 
 
 def test_cancellation_is_polled_between_long_lines(monkeypatch):

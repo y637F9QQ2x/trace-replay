@@ -36,6 +36,7 @@ from .pageindex import PageIndex
 from .parser import (
     ACCESS_KINDS,
     MAX_LINE_FIELDS,
+    MAX_LINE_SCAN,
     MAX_NAME_LENGTH,
     MAX_VALUE,
     READ,
@@ -46,7 +47,7 @@ from .parser import (
 )
 from .segment import ACCESS_ITEM_BYTES, MAX_SEGMENT_BLOB_BYTES, SegmentBuilder
 from .source import TraceSource
-from .store import U32, U64, CacheWriter
+from .store import MAX_BLOB_BYTES, MAX_TABLE_BYTES, U32, U64, CacheWriter
 
 __all__ = ("IndexOptions", "TraceStats", "index_trace")
 
@@ -54,7 +55,10 @@ PROGRESS_LINES = 1 << 14
 """Progress is reported (and cancellation checked) every this many lines, or sooner (:data:`PROGRESS_BYTES`)."""
 PROGRESS_BYTES = 4 << 20
 """Progress is also reported once this many characters were read since the last report, so a
-trace of long lines is checked for cancellation as often as one of short lines."""
+trace of long lines is checked for cancellation as often as one of short lines (and, for a
+gzip file, once this many compressed bytes were read)."""
+POSITION_LINES = 64
+"""Lines between two looks at the compressed position of a gzip file."""
 SPELLING_LIMIT = 4096
 """Register spellings remembered for the fast path (a hostile trace can invent any number)."""
 MAX_SPELLING_LENGTH = 2 * MAX_NAME_LENGTH
@@ -170,9 +174,12 @@ class _Builder:
         if options.architecture is not None:
             self._set_arch(architecture_by_name(options.architecture))  # type: ignore[arg-type]
         self.pending: list = []
+        """``(line number, registers, accesses)`` of the lines held while the architecture is undecided."""
         self.pending_names: dict = {}
         self.pending_fields = 0
         self.pending_bytes = 0
+        self.replaying: Optional[int] = None
+        """The number of the held line being replayed once the architecture is decided (warnings name it)."""
         # statistics
         self.lines = 0
         self.blank = 0
@@ -185,6 +192,8 @@ class _Builder:
         self.warnings: list = []
         # trace state
         self.steps = 0
+        self.snapshot_accesses = 0
+        """Memory fields of the first step's line: what the memory held before any instruction ran."""
         self.pc = 0
         self.pc_known_from: Optional[int] = None
         self.segment: Optional[SegmentBuilder] = None
@@ -230,7 +239,8 @@ class _Builder:
             if len(self.names) >= self.limits.max_registers:
                 if len(self.index_of) < SPELLING_LIMIT:
                     self.index_of[name] = -1
-                self._warn(f"line {self.lines}: register {name!r} dropped (more than {self.limits.max_registers} registers)")
+                self._warn(f"line {self._line()}: register {name!r} dropped "
+                           f"(more than {self.limits.max_registers} registers)")
                 return -1
             index = len(self.names)
             self.names.append(canonical)
@@ -250,8 +260,16 @@ class _Builder:
         self._set_arch(detected)
         pending, self.pending, self.pending_names = self.pending, [], {}
         self.pending_fields = self.pending_bytes = 0
-        for registers, accesses in pending:
-            self._step([(self._resolve(name), value) for name, value in registers], accesses)
+        try:
+            for line, registers, accesses in pending:
+                self.replaying = line
+                self._step([(self._resolve(name), value) for name, value in registers], accesses)
+        finally:
+            self.replaying = None
+
+    def _line(self) -> int:
+        """The number of the line being read (or replayed), for warnings."""
+        return self.lines if self.replaying is None else self.replaying
 
     def _resolve(self, name: str) -> int:
         index = self.index_of.get(name)
@@ -279,16 +297,23 @@ class _Builder:
         :func:`parse_line`, and a new spelling of a known register is remembered when it
         is at most :data:`MAX_SPELLING_LENGTH` characters.  Like
         :func:`parse_line`, a line is read up to :data:`~.parser.MAX_LINE_FIELDS` non-empty
-        fields and the rest counts as one bad field.
+        fields (and :data:`~.parser.MAX_LINE_SCAN` fields of any kind) and the rest counts
+        as one bad field.
         """
         registers: list = []
         accesses: list = []
         bad = 0
         fields = 0
+        scanned = 0
         index_of = self.index_of
         kinds = self._kinds
         limit = self.limits.max_access_bytes
         for token in _fields(line):
+            scanned += 1
+            if scanned > MAX_LINE_SCAN:
+                bad += 1
+                self._too_many_fields()
+                break
             key, separator, value = token.partition("=")
             if not separator and not token.strip():
                 continue
@@ -366,7 +391,7 @@ class _Builder:
             self._too_many_fields()
         if not self._account(registers, accesses, bad):
             return
-        self.pending.append((registers, accesses))
+        self.pending.append((self.lines, registers, accesses))
         names = self.pending_names
         for name, _ in registers:
             if name not in names and (len(names) < PENDING_NAMES or name in _ALWAYS_COLLECTED):
@@ -428,11 +453,13 @@ class _Builder:
             segment.checkpoint = list(values)
             segment.known = self.known
         if accesses and step == 0:
+            # Recorded first among step 0's accesses (instruction 0's own come with the next line).
             for _, address, data in accesses:
                 segment.add_access(0, READ, address, data)
                 self.accesses += 1
                 self.access_bytes += len(data)
                 self.encoded += ACCESS_ITEM_BYTES + len(data)
+            self.snapshot_accesses = len(accesses)
         self.steps = step + 1
 
     # -- segments -------------------------------------------------------------------
@@ -500,25 +527,35 @@ class _Builder:
             flat.extend([0] * (count - len(checkpoint)))
         executions = PageIndex.build(self.exec_page, self.exec_seg, (self.exec_mask,), cancelled)
         memory = PageIndex.build(self.mem_page, self.mem_seg, (self.mem_read, self.mem_write), cancelled)
-        writer = self.writer
-        arrays = {
-            "seg_first": writer.array(self.seg_first).to_json(),
-            "seg_steps": writer.array(self.seg_steps).to_json(),
-            "seg_offset": writer.array(self.seg_offset).to_json(),
-            "seg_length": writer.array(self.seg_length).to_json(),
-            "seg_size": writer.array(self.seg_size).to_json(),
-            "checkpoints": writer.array(flat).to_json(),
-            "checkpoint_known": writer.array(self.checkpoint_known).to_json(),
-            "exec_pages": writer.array(executions.pages).to_json(),
-            "exec_starts": writer.array(executions.starts).to_json(),
-            "exec_segs": writer.array(executions.segs).to_json(),
-            "exec_masks": writer.array(executions.masks[0]).to_json(),
-            "mem_pages": writer.array(memory.pages).to_json(),
-            "mem_starts": writer.array(memory.starts).to_json(),
-            "mem_segs": writer.array(memory.segs).to_json(),
-            "mem_reads": writer.array(memory.masks[0]).to_json(),
-            "mem_writes": writer.array(memory.masks[1]).to_json(),
+        tables = {
+            "seg_first": self.seg_first,
+            "seg_steps": self.seg_steps,
+            "seg_offset": self.seg_offset,
+            "seg_length": self.seg_length,
+            "seg_size": self.seg_size,
+            "checkpoints": flat,
+            "checkpoint_known": self.checkpoint_known,
+            "exec_pages": executions.pages,
+            "exec_starts": executions.starts,
+            "exec_segs": executions.segs,
+            "exec_masks": executions.masks[0],
+            "mem_pages": memory.pages,
+            "mem_starts": memory.starts,
+            "mem_segs": memory.segs,
+            "mem_reads": memory.masks[0],
+            "mem_writes": memory.masks[1],
         }
+        # The reader refuses a table over MAX_BLOB_BYTES and tables over MAX_TABLE_BYTES in all:
+        # a trace that needs more is refused here, before anything else is written.
+        total = 0
+        for name, values in tables.items():
+            size = len(values) * values.itemsize
+            total += size
+            if size > MAX_BLOB_BYTES or total > MAX_TABLE_BYTES:
+                raise ParseError(f"the trace is too large to index: its index tables would take more than a cache "
+                                 f"may hold ({MAX_BLOB_BYTES:,} bytes for one, {MAX_TABLE_BYTES:,} in all)")
+        writer = self.writer
+        arrays = {name: writer.array(values).to_json() for name, values in tables.items()}
         arch = self.arch
         toc = {
             "architecture": {
@@ -531,6 +568,7 @@ class _Builder:
             },
             "registers": list(self.names),
             "steps": self.steps,
+            "snapshot_accesses": self.snapshot_accesses,
             "pc_known_from": self.pc_known_from,
             "segments": len(self.seg_first),
             "segment_steps": self.options.segment_steps,
@@ -579,6 +617,11 @@ def index_trace(
     line_limit = options.limits.max_line_bytes
     countdown = PROGRESS_LINES
     consumed = 0
+    # A gzip file can hold long stretches that give no line (empty members, padding): the
+    # reader polls cancelled() itself while it reads them, and the compressed position
+    # counts here too, so a few short lines far apart are not read without a poll.
+    compressed = bool(source.compressed)
+    polled_at = source.position() if compressed else 0
     for text in source.lines(line_limit, cancelled):
         if text is None:
             builder.overlong_line()
@@ -587,9 +630,12 @@ def index_trace(
             feed(text)
             consumed += len(text)
         countdown -= 1
-        if not countdown or consumed >= PROGRESS_BYTES:
+        if (not countdown or consumed >= PROGRESS_BYTES
+                or (compressed and not countdown % POSITION_LINES and source.position() - polled_at >= PROGRESS_BYTES)):
             countdown = PROGRESS_LINES
             consumed = 0
+            if compressed:
+                polled_at = source.position()
             if cancelled is not None and cancelled():
                 raise Cancelled("indexing the trace was cancelled")
             if progress is not None:

@@ -8,6 +8,7 @@ no trace logic here.
 
 from __future__ import annotations
 
+import threading
 import traceback
 from typing import Any, Callable, Optional
 
@@ -105,6 +106,8 @@ class TimelineWidget(QWidget):
         session = self.owner.session
         if session is None:
             return
+        # At most EXACT_MARKER_SEGMENTS (8) segments are decoded for the markers, and they do
+        # not push the segments being worked with out of the cache (the redraw is on the main thread).
         model = session.timeline(width)
         scale = width / model.buckets
         third = max(1, height // 3)
@@ -169,6 +172,10 @@ class TraceSidebar(ui.SidebarWidget):
         self.session: Any = None
         self.memory_address: Optional[int] = None
         self._names: tuple = ()
+        self._queued: Optional[str] = None
+        """The redraw queued for the main thread by a change made on another thread ("timeline" or "all")."""
+        self._queue_lock = threading.Lock()
+        """Guards ``_queued``: a worker thread queues while the main thread takes the queued redraw."""
         self._build()
         controller.add_listener(self._attached)
         self._run(self.bind)
@@ -268,8 +275,20 @@ class TraceSidebar(ui.SidebarWidget):
         self.refresh()
 
     def _attached(self, bv: Any) -> None:
-        if self.bv is not None and adapter.view_key(bv) == adapter.view_key(self.bv):
+        if self.bv is None or adapter.view_key(bv) != adapter.view_key(self.bv):
+            return
+        if adapter.is_main_thread():
             self.bind()
+            return
+        # A trace attached or closed on another thread (a script): Qt widgets are redrawn on the
+        # main thread only, and not at all when the sidebar has moved to another view meanwhile.
+        view = self.bv
+
+        def later() -> None:
+            if self.bv is view:
+                self._run(self.bind)
+
+        adapter.post_to_main_thread(later)
 
     def notifyViewChanged(self, view_frame: Any) -> None:  # noqa: N802 (Binary Ninja callback)
         data = None
@@ -289,7 +308,30 @@ class TraceSidebar(ui.SidebarWidget):
         # Through _run: the session drops a listener that raises, so a failed redraw shows
         # in the status line and the sidebar stays subscribed.  A move of the cursor in
         # the view only changes the run markers of the timeline.
-        self._run(self.timeline.update if change == CHANGE_FOCUS else self.refresh)
+        redraw = "timeline" if change == CHANGE_FOCUS else "all"
+        if adapter.is_main_thread():
+            self._redraw(redraw)
+            return
+        # Changed on another thread (a script in the Python console moving the trace): the
+        # widgets are redrawn on the main thread, once for any number of changes queued
+        # meanwhile, and not at all when the sidebar follows another trace by then.
+        with self._queue_lock:
+            queued = self._queued
+            self._queued = "all" if queued == "all" or (queued is not None and queued != redraw) else redraw
+            if queued is not None:
+                return  # a redraw is already on its way and will show this change too
+        session = self.session
+
+        def later() -> None:
+            with self._queue_lock:
+                pending, self._queued = self._queued, None
+            if pending is not None and self.session is session:
+                self._redraw(pending)
+
+        adapter.post_to_main_thread(later)
+
+    def _redraw(self, what: str) -> None:
+        self._run(self.timeline.update if what == "timeline" else self.refresh)
 
     # -- actions --------------------------------------------------------------------
 

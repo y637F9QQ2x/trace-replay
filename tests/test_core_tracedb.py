@@ -309,6 +309,76 @@ def test_the_segment_cache_counts_the_tables_built_after_decoding():
     assert db._cache_sizes == {} and db._cache_bytes == 0
 
 
+def test_scans_for_a_redraw_never_push_the_working_segments_out_of_the_cache():
+    """The timeline markers and the memory view look at many segments once: the segments being
+    stepped through stay cached (a full LRU used to decode all of them again on every step)."""
+    probe = open_text(HOT_LINE, segment_steps=4)
+    first = probe._segment(0)
+    first.pc_offsets(0x401000)
+    size = first.nbytes
+    db = open_text(HOT_LINE, segment_steps=4, cache_size=3 * size)
+    db.registers(37)
+    db.registers(38)  # the step being looked at: its segment is the working set
+    working = db.segment_of(38)
+    assert working in db._cache
+    exact = db.execution_density(0x401000, 10, exact_segments=100)  # every one of the 10 segments
+    assert exact.exact and exact.total == 5
+    assert working in db._cache and db.transient_decodes > 0
+    assert db._cache_bytes == sum(db._cache_sizes.values()) and set(db._cache_sizes) == set(db._cache)
+    density = db.access_density(0x2000, 1, WRITE, 10, exact_segments=100)
+    assert density.exact and density.total == 39 and working in db._cache
+    snapshot = db.memory(0, 0x2000, 1, budget=100)  # inferred from a later write's neighbours: scans ahead
+    assert snapshot.known == b"\x00" and working in db._cache
+    # step 36 opens its segment: the latest earlier write (step 35's, logged on line 36) is found by a scan
+    assert db.memory(36, 0x2000, 1).data == bytes([36]) and working in db._cache
+    again = db.transient_decodes
+    db.registers(38)
+    assert db.transient_decodes == again  # the working segment was still cached: no decode
+    big = open_text(HOT_LINE, segment_steps=4)
+    big.execution_density(0x401000, 10, exact_segments=100)
+    assert big.transient_decodes == 0 and len(big._cache) == 10  # with room, a scan's segments stay cached
+
+
+def test_first_line_memory_is_known_at_step_zero_even_when_instruction_zero_writes_it():
+    """Some tracers log memory on the first line: those bytes are what the memory held at step 0."""
+    db = open_text("rax=0x0,rsp=0x8000,rip=0x1000,mr=0x7ff8:1122334455667788\n"
+                   "rsp=0x7ff8,rip=0x2000,mw=0x7ff8:0510000000000000\n"
+                   "rip=0x2001\n")
+    assert db.snapshot_accesses == 1
+    at_zero = db.memory(0, 0x7FF8, 8)
+    assert at_zero.known == bytes([KNOWN]) * 8 and at_zero.data == bytes.fromhex("1122334455667788")
+    assert at_zero.access == bytes([WRITE | READ]) * 8  # read on the first line, written by instruction 0
+    at_one = db.memory(1, 0x7FF8, 8)
+    assert at_one.known == bytes([KNOWN]) * 8 and at_one.data == bytes.fromhex("0510000000000000")
+    plain = open_text("rax=0x0,rsp=0x8000,rip=0x1000\nrip=0x2000,mw=0x7ff8:0510000000000000\nrip=0x2001\n")
+    assert plain.snapshot_accesses == 0 and plain.memory(0, 0x7FF8, 8).known == bytes(8)  # written, never seen
+    reads = open_text("rax=0x0,rsp=0x8000,rip=0x1000,mr=0x7ff8:11\nrip=0x2000,mr=0x7ff9:22\nrip=0x2001\n")
+    assert reads.snapshot_accesses == 1 and reads.memory(0, 0x7FF8, 2).data == b"\x11\x22"  # both known at step 0
+
+
+def test_a_cache_without_the_first_line_count_still_opens():
+    raw = cache_bytes("rax=0x0,rsp=0x8000,rip=0x1000,mr=0x7ff8:11\nrsp=0x7ff8,rip=0x2000,mw=0x7ff8:05\nrip=0x2001\n")
+    older = TraceDB.from_file(io.BytesIO(rewrite_toc(raw, lambda toc: toc.pop("snapshot_accesses"))))
+    assert older.snapshot_accesses == 0 and older.memory(0, 0x7FF8, 1).known == b"\x00"  # as before
+    for bad in (-1, "1", 1.5, None):
+        with pytest.raises(CacheError, match="first-line memory count"):
+            TraceDB.from_file(io.BytesIO(rewrite_toc(raw, lambda toc: toc.update(snapshot_accesses=bad))))
+    huge = TraceDB.from_file(io.BytesIO(rewrite_toc(raw, lambda toc: toc.update(snapshot_accesses=1 << 40))))
+    assert huge.memory(0, 0x7FF8, 1).data == b"\x11"  # capped by the accesses step 0 has
+
+
+def test_tables_too_large_for_memory_are_a_cache_error(monkeypatch):
+    """A MemoryError while loading is not a CacheError: the trace was not indexed again, the load failed."""
+    raw = cache_bytes(fixture_text("x86_frame.trace"))
+
+    def exhausted(self, reader):
+        raise MemoryError()
+
+    monkeypatch.setattr(TraceDB, "_load", exhausted)
+    with pytest.raises(CacheError, match="do not fit in memory"):
+        TraceDB.from_file(io.BytesIO(raw))
+
+
 def test_open_close_and_context_manager():
     raw = cache_bytes(fixture_text("x86_frame.trace"))
     with TraceDB.from_file(io.BytesIO(raw), owns=True) as db:

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import traceback
 import weakref
 from collections import OrderedDict
@@ -22,7 +23,7 @@ from typing import Any, Callable, Optional
 
 import binaryninja as bn
 
-from .core.bookmarks import Bookmarks
+from .core.bookmarks import MAX_BOOKMARKS, MAX_NOTE, Bookmarks
 from .core.loader import CACHE_SUFFIX
 from .core.rebase import AddressMap
 from .core.session import CHANGE_BOOKMARKS, CHANGE_MAPPING, CHANGE_STEP, TraceSession
@@ -55,6 +56,30 @@ LOGGER_NAME = "Tenet Trace Explorer"
 METADATA_KEY = "trace_replay.state"
 STATE_FORMAT = 1
 MAX_REMEMBERED_TRACES = 32
+MAX_PATH_CHARS = 32767
+"""The longest trace path that can be opened (the Windows limit; Linux and macOS allow fewer)."""
+_KEY_CHARS = 61
+"""The longest key of a trace: its fingerprint (the file size, a colon and 40 hex digits)."""
+_NUMBER_CHARS = 20
+"""The most digits of a step, an address offset or a ``used`` counter (all are below 2**64)."""
+_ESCAPED_CHARS = 12
+"""The most JSON text ``json.dumps`` writes for one character (two ``\\uXXXX`` escapes outside the BMP)."""
+_BOOKMARK_CHARS = len('[, ""], ') + _NUMBER_CHARS + _ESCAPED_CHARS * MAX_NOTE
+"""The most JSON text of one saved bookmark, with its separator."""
+_ENTRY_CHARS = (len('"": {"path": "", "slide": , "bookmarks": {"format": 1, "bookmarks": []}, "used": }, ')
+                + _ESCAPED_CHARS * (_KEY_CHARS + MAX_PATH_CHARS) + 2 * _NUMBER_CHARS)
+"""The most JSON text of one trace's entry (with its key and separator) apart from its bookmarks."""
+MAX_STATE_CHARS = (len('{"format": 1, "traces": {}, "last": ""}') + _ESCAPED_CHARS * _KEY_CHARS
+                   + MAX_REMEMBERED_TRACES * (_ENTRY_CHARS + MAX_BOOKMARKS * _BOOKMARK_CHARS))
+"""The longest saved state (JSON text) any release of this extension writes: as many traces as
+are remembered, each with the longest path and as many bookmarks as a trace can have, every
+note as long as allowed and made of the characters JSON escapes the most (about 1.9 GB).
+A longer value was not written by this extension: it is not parsed (state from a shared
+database is untrusted) and saving leaves it unchanged, as it does state of a newer format."""
+MAX_USED = 1 << 62
+"""``used`` counters at or past this (or not plain ints) count as 0 when entries are ranked."""
+MAX_MEMO_FILES = 256
+"""Files whose answer to "is there a trace to reload" is remembered."""
 CACHE_NEXT_TO_TRACE = "Next to the trace"
 CACHE_IN_USER_FOLDER = "Binary Ninja user folder"
 CACHE_OFF = "Do not keep a cache"
@@ -77,6 +102,54 @@ def log_warn(text: str) -> None:
 
 def log_error(text: str) -> None:
     bn.log_error(text, LOGGER_NAME)
+
+
+# --------------------------------------------------------------- the main thread
+
+
+def is_main_thread() -> bool:
+    """Whether this is Binary Ninja's main (user interface) thread; True when that cannot be told."""
+    try:
+        return bool(bn.is_main_thread())
+    except Exception:
+        return True
+
+
+def post_to_main_thread(action: Callable[[], Any]) -> None:
+    """Run ``action()`` on the main thread later; a failure there is logged, never raised into Binary Ninja."""
+
+    def run() -> None:
+        try:
+            action()
+        except Exception:
+            log_error(f"a trace view failed to update:\n{traceback.format_exc()}")
+
+    bn.execute_on_main_thread(run)
+
+
+def run_on_main_thread(func: Callable[..., Any], *args: Any) -> Any:
+    """``func(*args)`` on the main thread, waiting for its result (here when this is the main thread).
+
+    Plugin commands run on a worker thread, while moving the trace redraws the sidebar,
+    whose Qt widgets may only be touched from the main thread.  An exception is raised here.
+    """
+    if is_main_thread():
+        return func(*args)
+    outcome: list = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, func(*args)))
+        except BaseException as exc:  # handed back to the waiting thread
+            outcome.append((False, exc))
+
+    bn.execute_on_main_thread_and_wait(run)
+    if not outcome:
+        raise RuntimeError("the main thread did not run the action")
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
 
 
 # ------------------------------------------------------------------- the view
@@ -174,17 +247,41 @@ def navigate(bv: Any, address: int) -> bool:
         return False
 
 
+def _symbol_address(bv: Any, name: str) -> Optional[int]:
+    """The address of the binary's symbol called exactly ``name`` (None when there is none)."""
+    try:
+        symbols = bv.get_symbols_by_name(name)
+    except Exception:
+        return None
+    for symbol in symbols or ():
+        try:
+            address = symbol.address
+        except Exception:
+            continue
+        if isinstance(address, int) and 0 <= address <= MAX_ADDRESS:
+            return address
+    return None
+
+
 def parse_address(bv: Any, text: str, here: int = 0, session: Optional[TraceSession] = None) -> int:
     """A trace address typed by the user.
 
-    A plain number (``0x7ffe0010``, ``7ffe0010``) is taken as a trace address.  Anything
-    else is a Binary Ninja expression (``main+0x10``, ``data_404000``) giving an address
-    of the binary, which ``session`` (when given) maps to the trace.  Raises
-    :class:`ValueError` when the text is neither.
+    A number with a ``0x`` or ``#`` prefix is taken as a trace address.  Otherwise a
+    symbol of the binary with exactly that name comes first, as in Binary Ninja's own
+    address fields (``add``, ``_add`` and ``face`` are also hex numbers); then a plain
+    number (``7ffe0010``, ``401000h``) is a trace address, and anything else is a Binary
+    Ninja expression (``main+0x10``, ``data_404000``).  A symbol or an expression gives an
+    address of the binary, which ``session`` (when given) maps to the trace.  Raises
+    :class:`ValueError` when the text is none of these.
     """
     cleaned = str(text).strip()
     if not cleaned:
         raise ValueError("no address given")
+    explicit = cleaned[:2].lower() == "0x" or cleaned.startswith("#")
+    if not explicit:
+        symbol = _symbol_address(bv, cleaned)
+        if symbol is not None:
+            return session.to_trace(symbol) if session is not None else symbol
     try:
         number = parse_number(cleaned)
     except ValueError:
@@ -258,25 +355,31 @@ def _empty_state() -> dict:
 
 
 def _read_state(bv: Any) -> tuple:
-    """``(state, newer)``: the saved state as :func:`load_state` returns it, and whether a newer
-    release of the extension saved it (in a format this one does not read)."""
+    """``(state, kept)``: the saved state as :func:`load_state` returns it, and why saving must
+    leave it unchanged (None when it may be replaced): a newer release of the extension saved it
+    (in a format this one does not read), or it is longer than any release writes."""
     try:
         raw = bv.query_metadata(METADATA_KEY)
     except Exception:
-        return _empty_state(), False
+        return _empty_state(), None
+    if not isinstance(raw, str):
+        return _empty_state(), None
+    if len(raw) > MAX_STATE_CHARS:
+        return _empty_state(), "is longer than Tenet Trace Explorer writes"  # not parsed
     try:
-        state = json.loads(raw) if isinstance(raw, str) else None
+        state = json.loads(raw)
     except (ValueError, RecursionError, MemoryError):
         # corrupt or crafted metadata (deeply nested JSON exhausts the recursion limit)
         state = None
     if not isinstance(state, dict):
-        return _empty_state(), False
+        return _empty_state(), None
     version = state.get("format")
     if version != STATE_FORMAT or not isinstance(state.get("traces"), dict):
-        return _empty_state(), type(version) is int and version > STATE_FORMAT
+        newer = type(version) is int and version > STATE_FORMAT
+        return _empty_state(), "was saved by a newer Tenet Trace Explorer" if newer else None
     traces = {key: value for key, value in state["traces"].items() if isinstance(key, str) and isinstance(value, dict)}
     last = state.get("last") if isinstance(state.get("last"), str) else None
-    return {"format": STATE_FORMAT, "traces": traces, "last": last}, False
+    return {"format": STATE_FORMAT, "traces": traces, "last": last}, None
 
 
 def load_state(bv: Any) -> dict:
@@ -284,45 +387,147 @@ def load_state(bv: Any) -> dict:
     return _read_state(bv)[0]
 
 
-def save_state(bv: Any, state: dict) -> bool:
+def _encode_state(state: dict) -> Optional[str]:
+    """``state`` as JSON text; None (logged) when it cannot be written."""
     try:
-        bv.store_metadata(METADATA_KEY, json.dumps(state))
+        return json.dumps(state)
+    except Exception as exc:
+        log_warn(f"could not save the trace state in the database: {exc}")
+        return None
+
+
+def _store_state(bv: Any, text: str) -> bool:
+    try:
+        bv.store_metadata(METADATA_KEY, text)
     except Exception as exc:
         log_warn(f"could not save the trace state in the database: {exc}")
         return False
+    finally:
+        _SAVED_TRACE.forget(_memo_key(bv))
     return True
+
+
+def save_state(bv: Any, state: dict) -> bool:
+    text = _encode_state(state)
+    return text is not None and _store_state(bv, text)
+
+
+def _used(entry: Any) -> int:
+    """An entry's ``used`` counter for ranking: a plain int in ``0 .. MAX_USED - 1``, anything else 0.
+
+    A crafted counter (a 4,300-digit number, a float) would otherwise make every later save
+    fail, or keep its entry forever.
+    """
+    value = entry.get("used") if isinstance(entry, dict) else None
+    return value if type(value) is int and 0 <= value < MAX_USED else 0
+
+
+def _json_length(value: Any) -> int:
+    return len(json.dumps(value))
+
+
+def _fit_state(state: dict, key: str, ranks: dict) -> None:
+    """Bring the saved text under :data:`MAX_STATE_CHARS`, which only state this extension did not
+    write can exceed: the least recently used other traces lose their bookmarks first, then their
+    entries; as a last resort the current trace loses as few notes, then bookmarks, as it must."""
+    traces = state["traces"]
+    # Each entry counts as '"name": {...}, ' and the last has no ', ' (the current trace's
+    # entry always stays): exactly what json.dumps writes.
+    sizes = {name: _json_length(name) + _json_length(entry) + 4 for name, entry in traces.items()}
+    total = _json_length({**state, "traces": {}, "last": key}) + sum(sizes.values()) - 2
+    if total <= MAX_STATE_CHARS:
+        return
+    others = sorted((name for name in traces if name != key), key=ranks.__getitem__)
+    for name in others:
+        if total <= MAX_STATE_CHARS:
+            return
+        if "bookmarks" in traces[name]:
+            traces[name] = {field: value for field, value in traces[name].items() if field != "bookmarks"}
+            resized = _json_length(name) + _json_length(traces[name]) + 4
+            total += resized - sizes[name]
+            sizes[name] = resized
+    for name in others:
+        if total <= MAX_STATE_CHARS:
+            return
+        total -= sizes.pop(name)
+        del traces[name]
+    if total > MAX_STATE_CHARS:
+        _trim_bookmarks(traces[key], total - MAX_STATE_CHARS)
+
+
+def _trim_bookmarks(entry: dict, excess: int) -> None:
+    """Cut at least ``excess`` characters from the saved text of ``entry``'s bookmarks (as
+    :func:`remember_trace` writes them): the notes of the last bookmarks go first, then the last
+    bookmarks themselves, only as many as needed."""
+    marks = entry.get("bookmarks")
+    items = marks.get("bookmarks") if isinstance(marks, dict) else None
+    if not isinstance(items, list):
+        return
+    notes = 0
+    index = len(items)
+    while excess > 0 and index > 0:
+        index -= 1
+        step, note = items[index]
+        if note:
+            excess -= _json_length(note) - 2  # the note becomes ""
+            items[index] = [step, ""]
+            notes += 1
+    dropped = 0
+    while excess > 0 and items:
+        excess -= _json_length(items.pop()) + (2 if items else 0)  # with its ', ' when others remain
+        dropped += 1
+    if dropped:
+        log_warn(f"this trace's bookmarks do not all fit in the database: the last {dropped:,} and the notes "
+                 f"of the others were not saved")
+    elif notes:
+        log_warn(f"this trace's bookmarks do not all fit in the database: the notes of the last {notes:,} "
+                 f"were not saved")
 
 
 def remember_trace(bv: Any, session: TraceSession) -> None:
     """Save the session's trace path, slide and bookmarks in the database metadata.
 
-    State saved by a newer release (a format this one does not read) is left unchanged;
-    unreadable state is replaced.
+    State that must be kept (saved by a newer release, in a format this one does not read, or
+    longer than :data:`MAX_STATE_CHARS`, which no release writes) is left unchanged; unreadable
+    state is replaced.  At most :data:`MAX_REMEMBERED_TRACES` traces are kept (the least
+    recently used go first).
     """
-    state, newer = _read_state(bv)
-    if newer:
-        log_warn("the trace state in this database was saved by a newer Tenet Trace Explorer; it is left unchanged")
+    state, kept = _read_state(bv)
+    if kept:
+        log_warn(f"the trace state in this database {kept}; it is left unchanged")
         return
     key = session.db.source_fingerprint
     traces = state["traces"]
-    used = [entry.get("used") for entry in traces.values()]
+    # Each entry's rank is computed once (a sort that scanned for the minimum again for every
+    # entry to drop took hours on crafted state); the new entry ranks above all of them.
+    ranks = {name: _used(entry) for name, entry in traces.items()}
+    used = min(max(ranks.values(), default=0) + 1, MAX_USED - 1)
     traces[key] = {
         "path": session.trace_path,
         "slide": session.address_map.slide,
         "bookmarks": session.bookmarks.to_json(),
-        "used": max([value for value in used if type(value) is int] + [0]) + 1,
+        "used": used,
     }
+    ranks[key] = used
     if len(traces) > MAX_REMEMBERED_TRACES:
         # One stable sort: the least recently used go first, the earliest saved of equals
-        # before the others; the new entry has the highest "used" and always stays.
-        def last_used(name: str) -> int:
-            value = traces[name].get("used")
-            return value if type(value) is int else 0
-
-        keep = set(sorted(traces, key=last_used)[len(traces) - MAX_REMEMBERED_TRACES:])
-        state["traces"] = {name: entry for name, entry in traces.items() if name in keep}
+        # before the others; the new entry has the highest rank (last among equals, should
+        # crafted counters reach the cap) and always stays.
+        order = sorted(traces, key=lambda name: (ranks[name], name == key))
+        keep = set(order[len(traces) - MAX_REMEMBERED_TRACES:])
+        state["traces"] = traces = {name: entry for name, entry in traces.items() if name in keep}
     state["last"] = key
-    save_state(bv, state)
+    text = _encode_state(state)
+    if text is not None and len(text) > MAX_STATE_CHARS:
+        _fit_state(state, key, ranks)
+        text = _encode_state(state)
+        if text is not None and len(text) > MAX_STATE_CHARS:
+            # Only a path far longer than any system opens gets here: writing it would make
+            # every later save leave the state unchanged.
+            log_warn("the path of this trace is too long to save in the database; the trace state was not saved")
+            return
+    if text is not None:
+        _store_state(bv, text)
 
 
 def remembered(bv: Any, fingerprint: str) -> Optional[dict]:
@@ -338,16 +543,94 @@ def last_trace_path(bv: Any) -> Optional[str]:
     return path if isinstance(path, str) and path else None
 
 
+class _SavedTraceMemo:
+    """``(session_id, view type)`` -> whether that view's database names a trace to reload, as last read.
+
+    Thread-safe.  An answer read while the state was being saved is dropped (``put`` with
+    the generation from before the read), so a stale answer is never kept.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._answers: OrderedDict = OrderedDict()
+        self._generation = 0
+
+    def get(self, key: Any) -> tuple:
+        """``(answer or None, generation)``."""
+        with self._lock:
+            answer = self._answers.get(key) if key is not None else None
+            if answer is not None:
+                self._answers.move_to_end(key)
+            return answer, self._generation
+
+    def put(self, key: Any, answer: bool, generation: int) -> None:
+        with self._lock:
+            if key is None or generation != self._generation:
+                return
+            self._answers[key] = answer
+            while len(self._answers) > MAX_MEMO_FILES:
+                self._answers.popitem(last=False)
+
+    def forget(self, key: Any) -> None:
+        with self._lock:
+            self._generation += 1
+            if key is not None:
+                self._answers.pop(key, None)
+
+
+_SAVED_TRACE = _SavedTraceMemo()
+
+
+def _memo_key(bv: Any) -> Optional[tuple]:
+    """The file and view type of ``bv`` (the views of one file, Raw and ELF say, keep their own metadata)."""
+    try:
+        key = bv.file.session_id
+    except Exception:
+        return None
+    if not isinstance(key, int):
+        return None
+    try:
+        kind = bv.view_type
+    except Exception:
+        kind = None
+    return key, kind if isinstance(kind, str) else None
+
+
+def has_saved_trace(bv: Any) -> bool:
+    """Whether the database names a trace to reload (the validity of Reload Last Trace).
+
+    Binary Ninja asks on every menu and command palette it shows, on the main thread: the
+    saved state is parsed once per view and the answer kept until the state is saved again.
+    """
+    key = _memo_key(bv)
+    answer, generation = _SAVED_TRACE.get(key)
+    if answer is not None:
+        return answer
+    found = last_trace_path(bv) is not None
+    _SAVED_TRACE.put(key, found, generation)
+    return found
+
+
 def restore_into(bv: Any, session: TraceSession) -> bool:
     """Apply the saved slide and bookmarks of this trace to ``session``; False when none were saved."""
+    return restore_saved(bv, session)[0]
+
+
+def restore_saved(bv: Any, session: TraceSession) -> tuple:
+    """``(found, slide restored)``: apply what was saved for this trace to ``session``.
+
+    The bookmarks are applied whenever an entry exists; the slide only when it is a valid
+    address offset (a damaged one is ignored, so the caller can infer it instead).
+    """
     entry = remembered(bv, session.db.source_fingerprint)
     if entry is None:
-        return False
+        return False, False
     slide = entry.get("slide")
-    if type(slide) is int and 0 <= slide < 1 << 64:
+    restored = type(slide) is int and 0 <= slide < 1 << 64
+    if restored:
         session.set_address_map(session.address_map.with_slide(slide))
     session.set_bookmarks(Bookmarks.from_json(entry.get("bookmarks"), session.step_count))
-    return True
+    return True, restored
 
 
 # ---------------------------------------------------------------- the controller

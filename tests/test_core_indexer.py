@@ -83,6 +83,28 @@ def test_unknown_registers_become_extras_until_the_limit():
     assert any("dropped" in warning for warning in db.stats.warnings)
 
 
+def test_dropped_register_warnings_name_the_line_that_gave_the_register():
+    """Lines held while the architecture was undecided were replayed with the number of the line that decided it."""
+    lines = [",".join(f"q{index}=0x1" for index in range(70)) + ",pc=0x1000"]  # line 1: 71 names
+    lines += ["pc=0x1004"] * 20
+    lines.append("pc=0x1008,z1=0x1,z2=0x2")  # line 22, still undecided
+    lines += ["pc=0x100c"] * 60  # the architecture is decided at line 64
+    lines.append("pc=0x1010,z3=0x3")  # line 83, read after the decision
+    db = open_text("\n".join(lines) + "\n")
+    assert db.arch.name == "generic" and len(db.register_names) == 64
+    warnings = [warning for warning in db.stats.warnings if "dropped" in warning]
+    assert warnings[:7] == [f"line 1: register 'q{index}' dropped (more than 64 registers)" for index in range(63, 70)]
+    assert "line 22: register 'z1' dropped (more than 64 registers)" in warnings
+    assert "line 22: register 'z2' dropped (more than 64 registers)" in warnings
+    assert "line 83: register 'z3' dropped (more than 64 registers)" in warnings
+    assert not any(warning.startswith("line 64:") for warning in warnings)
+
+
+def test_the_first_line_memory_count_is_recorded():
+    assert toc_of("rax=0x0,rip=0x1000,mr=0x10:01,mr=0x20:02\nrip=0x1004,mw=0x10:05\n")["snapshot_accesses"] == 2
+    assert toc_of("rax=0x0,rip=0x1000\nrip=0x1004,mw=0x10:05\n")["snapshot_accesses"] == 0
+
+
 def test_forced_architecture():
     db = open_text("pc=0x10,r0=0x1\npc=0x14\n", architecture="aarch64")
     assert db.arch.name == "aarch64"

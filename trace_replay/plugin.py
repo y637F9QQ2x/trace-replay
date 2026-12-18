@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import traceback
 from typing import Any, Callable, Optional
 
@@ -215,6 +216,41 @@ def _session(bv: Any) -> TraceSession:
     return session
 
 
+def _on_main_thread(func: Callable[..., Any], *args: Any) -> Any:
+    """``func(*args)`` on Binary Ninja's main thread, waiting for its result.
+
+    Commands run on a worker thread, but moving the trace (or changing its mapping, focus,
+    watched memory or bookmarks) redraws the sidebar, whose widgets may only be touched
+    from the main thread.  Prompts stay in the command's thread; headless, without a user
+    interface, the call runs where it is.
+    """
+    if not _ui_enabled():
+        return func(*args)
+    return adapter.run_on_main_thread(func, *args)
+
+
+_DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def is_local_path(path: Any, windows: bool = os.name == "nt") -> bool:
+    """Whether ``path`` is a local absolute path: ``C:\\...`` on Windows, ``/...`` elsewhere.
+
+    A path saved in a database may come from someone else.  Network paths (``\\\\host\\share``,
+    ``//host/share``), Win32 device paths (``\\\\?\\``, ``\\\\.\\``) and NT object paths
+    (``\\??\\UNC\\host\\share``, ``\\??\\PIPE\\name``), in any letter case and with either kind
+    of slash, make Windows contact another host with the user's credentials, so only a
+    drive path (or, elsewhere, a path from the root) is accepted, never a relative one.
+    """
+    if not isinstance(path, str) or not path or "\0" in path:
+        return False
+    flipped = path.replace("/", "\\")
+    if flipped.startswith("\\\\") or flipped[:4] == "\\??\\":
+        return False
+    if windows:
+        return _DRIVE_PATH.match(path) is not None
+    return path.startswith("/")
+
+
 def _report(text: str) -> None:
     adapter.log_info(text)
 
@@ -272,7 +308,8 @@ class LoadTask(bn.BackgroundTaskThread):
             notes = [f"{plural(db.step_count, 'step')}, {db.arch.title}"]
             if reused:
                 notes.append("from the cache")
-            if adapter.restore_into(self.bv, session):
+            _, slide_restored = adapter.restore_saved(self.bv, session)  # bookmarks are restored either way
+            if slide_restored:
                 notes.append(session.address_map.describe() + " (saved)")
             elif self.rebase:
                 mapping, guess = adapter.guess_mapping(self.bv, session, self._is_cancelled)
@@ -454,11 +491,11 @@ def reload_trace_command(bv: Any) -> None:
     path = adapter.last_trace_path(bv)
     if path is None:
         raise ActionError("this database has no trace to reload")
-    # The path comes from the database, which may come from someone else: a network path
-    # (\\host\share, //host/share) or a device path (\\?\, \\.\) is never opened from it, and
-    # any other path is opened only once the user has seen it.
-    if path.replace("/", "\\").startswith("\\\\"):
-        raise ActionError("the saved trace path is a network or device path; open it with Load Trace... instead")
+    # The path comes from the database, which may come from someone else: only a local
+    # absolute path is opened from it (see is_local_path), and only once the user has seen it.
+    if not is_local_path(path):
+        raise ActionError("the saved trace path is not a local absolute path (it is a network or device path, or a "
+                          "relative one); open the trace with Load Trace... instead")
     if _ui_enabled():
         answer = bn.show_message_box(
             f"{TITLE}: Reload Last Trace",
@@ -474,7 +511,7 @@ def reload_trace_command(bv: Any) -> None:
 @_command("Close Trace")
 def close_trace_command(bv: Any) -> None:
     session = _session(bv)
-    adapter.CONTROLLER.detach(bv)
+    _on_main_thread(adapter.CONTROLLER.detach, bv)
     _report(f"closed {basename(session.trace_path) or 'the trace'}")
 
 
@@ -494,13 +531,13 @@ def go_to_step_command(bv: Any) -> None:
     value = bn.get_int_input(f"Step (0 to {format_count(session.step_count - 1)})", f"{TITLE}: Go to Step")
     if value is None:
         raise _Dismissed()
-    session.seek(int(value))
+    _on_main_thread(session.seek, int(value))
 
 
 def _stepper(title: str, move: Callable[[TraceSession], Any]) -> Callable[[Any], None]:
     @_command(title)
     def run(bv: Any) -> None:
-        move(_session(bv))
+        _on_main_thread(move, _session(bv))
 
     run.__name__ = title.lower().replace(" ", "_")
     return run
@@ -526,8 +563,11 @@ step_over_backward_command = _step_over(False)
 
 @_command("Skip to Binary Code")
 def skip_to_binary_command(bv: Any) -> None:
-    if _session(bv).next_mapped(True) is None:
+    session = _session(bv)
+    found = session.find_mapped(True)  # the search stays in this thread; the move goes to the main thread
+    if found is None:
         raise ActionError("the trace does not return to code of this binary after this step")
+    _on_main_thread(session.seek, found)
 
 
 def _execution(forward: bool) -> Callable[[Any, int], None]:
@@ -536,7 +576,7 @@ def _execution(forward: bool) -> Callable[[Any, int], None]:
     @_command(title)
     def run(bv: Any, address: int) -> None:
         session = _session(bv)
-        session.set_focus(address)
+        _on_main_thread(session.set_focus, address)
         where = "after" if forward else "before"
         _start_search(bv, title, lambda cancelled: session.find_execution(address, forward, cancelled),
                       f"the instruction at {format_address(address)} does not run {where} this step")
@@ -564,7 +604,7 @@ def _access(forward: bool) -> Callable[[Any, int], None]:
         # the watched range (timeline markers, the sidebar's Access buttons) holds at most this many bytes
         length = max(1, min(int(length_field.result or 1), MAX_MEMORY_WINDOW))
         kind = KIND_VALUES[kind_field.result if kind_field.result in (0, 1, 2) else 0]
-        session.set_watch(target, length)
+        _on_main_thread(session.set_watch, target, length)
         where = "after" if forward else "before"
         _start_search(bv, title, lambda cancelled: session.find_access(target, forward, kind, length, cancelled),
                       f"no {KIND_CHOICES[KIND_VALUES.index(kind)].lower()} of {format_address(target)} {where} this step")
@@ -586,7 +626,7 @@ def set_base_command(bv: Any) -> None:
     if not bn.get_form_input([field], f"{TITLE}: Set Trace Base"):
         raise _Dismissed()
     base = adapter.parse_address(bv, _text(field.result), current)
-    session.set_address_map(session.address_map.with_slide(bv.start - base))
+    _on_main_thread(session.set_address_map, session.address_map.with_slide(bv.start - base))
     _report(session.address_map.describe())
 
 
@@ -598,7 +638,7 @@ def infer_base_command(bv: Any) -> None:
 @_command("Toggle Bookmark")
 def toggle_bookmark_command(bv: Any) -> None:
     session = _session(bv)
-    marked = session.toggle_bookmark()
+    marked = _on_main_thread(session.toggle_bookmark)
     _report(f"step {format_count(session.step)} {'bookmarked' if marked else 'bookmark removed'}")
 
 
@@ -607,7 +647,7 @@ def _bookmark(forward: bool) -> Callable[[Any], None]:
 
     @_command(title)
     def run(bv: Any) -> None:
-        if _session(bv).go_to_bookmark(forward) is None:
+        if _on_main_thread(_session(bv).go_to_bookmark, forward) is None:
             raise ActionError(f"no bookmark {'after' if forward else 'before'} this step")
 
     return run
@@ -632,7 +672,7 @@ def _has_trace(bv: Any, *_context: Any) -> bool:
 
 @_guard
 def _has_saved_trace(bv: Any) -> bool:
-    return adapter.last_trace_path(bv) is not None
+    return adapter.has_saved_trace(bv)  # parsed once per file: Binary Ninja asks on every menu
 
 
 # ----------------------------------------------------------------- registration

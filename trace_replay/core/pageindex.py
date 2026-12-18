@@ -17,7 +17,10 @@ decodes only those segments and checks their accesses exactly.
 from __future__ import annotations
 
 import bisect
+import heapq
+import itertools
 from array import array
+from collections import Counter
 from typing import Callable, Optional, Sequence
 
 from .errors import CacheError, Cancelled
@@ -27,6 +30,31 @@ __all__ = ("POLL_ENTRIES", "PageIndex")
 
 POLL_ENTRIES = 1 << 16
 """Entries :meth:`PageIndex.build` transposes between two ``cancelled()`` polls."""
+
+
+def _poll(cancelled: Optional[Callable[[], bool]]) -> None:
+    if cancelled is not None and cancelled():
+        raise Cancelled("indexing the trace was cancelled")
+
+
+def _sorted_pages(pages: Counter, cancelled: Optional[Callable[[], bool]]) -> array:
+    """The distinct ``pages`` in ascending order, sorted :data:`POLL_ENTRIES` at a time and merged."""
+    if len(pages) <= POLL_ENTRIES:
+        return array(U64, sorted(pages))
+    distinct = iter(pages)
+    pieces = []
+    while True:
+        piece = sorted(itertools.islice(distinct, POLL_ENTRIES))
+        if not piece:
+            break
+        pieces.append(piece)
+        _poll(cancelled)
+    result = array(U64)
+    for position, page in enumerate(heapq.merge(*pieces)):
+        if not position % POLL_ENTRIES:
+            _poll(cancelled)
+        result.append(page)
+    return result
 
 
 class PageIndex:
@@ -45,30 +73,31 @@ class PageIndex:
               cancelled: Optional[Callable[[], bool]] = None) -> "PageIndex":
         """Transpose segment-major entries (ascending segment order) into a page-major index.
 
-        Each entry's page slot is found by a binary search of the sorted pages and kept in
-        a compact array for the second pass, instead of a page -> slot dictionary (about a
-        hundred bytes less per distinct page).  ``cancelled()`` is polled every
-        :data:`POLL_ENTRIES` entries of each pass (:class:`Cancelled`).
+        The first pass counts the entries of each page a window of :data:`POLL_ENTRIES`
+        entries at a time, the distinct pages are sorted in pieces of that size and merged,
+        and the second pass places each entry by a binary search of the sorted pages.  No
+        single call runs over the whole column (that would hold the interpreter, and the
+        user interface, for seconds near the entry cap).  ``cancelled()`` is polled every
+        :data:`POLL_ENTRIES` entries of each pass, and between the pieces of the merge
+        (:class:`Cancelled`).
         """
         count = len(page_column)
-        pages = array(U64, sorted(set(page_column)))
+        counts: Counter = Counter()
+        for start in range(0, count, POLL_ENTRIES):
+            _poll(cancelled)
+            counts.update(page_column[start:start + POLL_ENTRIES])
+        pages = _sorted_pages(counts, cancelled)
         starts = array(U64, bytes(8 * (len(pages) + 1)))
-        slots = array(U64, bytes(8 * count))
-        for entry in range(count):
-            if cancelled is not None and not entry % POLL_ENTRIES and cancelled():
-                raise Cancelled("indexing the trace was cancelled")
-            slot = bisect.bisect_left(pages, page_column[entry])
-            slots[entry] = slot
-            starts[slot + 1] += 1
-        for index in range(len(pages)):
-            starts[index + 1] += starts[index]
+        for index, page in enumerate(pages):
+            starts[index + 1] = starts[index] + counts[page]
+        del counts
         cursor = array(U64, starts[:-1]) if len(pages) else array(U64)
         segs = array(U32, bytes(4 * count))
         masks = [array(U64, bytes(8 * count)) for _ in mask_columns]
         for entry in range(count):
             if cancelled is not None and not entry % POLL_ENTRIES and cancelled():
                 raise Cancelled("indexing the trace was cancelled")
-            slot = slots[entry]
+            slot = bisect.bisect_left(pages, page_column[entry])
             target = cursor[slot]
             cursor[slot] = target + 1
             segs[target] = seg_column[entry]

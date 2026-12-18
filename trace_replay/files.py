@@ -27,8 +27,9 @@ from typing import BinaryIO, Callable, Optional
 
 from .core.errors import CacheError, ParseError
 from .core.indexer import IndexOptions, index_trace
-from .core.loader import CACHE_SUFFIX, cache_matches_source
+from .core.loader import CACHE_SUFFIX, cache_matches_source, toc_matches_source
 from .core.source import TraceSource, basename
+from .core.store import CacheReader
 from .core.tracedb import DEFAULT_CACHE_BYTES, TraceDB
 
 __all__ = ("CACHE_SUFFIX", "PARTIAL_SUFFIX", "build_cache_file", "cache_matches", "load_trace", "open_cache",
@@ -97,6 +98,32 @@ def cache_matches(db: TraceDB, trace_path: str, options: Optional[IndexOptions] 
             return cache_matches_source(db, source, options)
     except (OSError, ValueError):
         return False
+
+
+def _open_matching_cache(cache_path: str, trace_path: str, options: Optional[IndexOptions]) -> Optional[TraceDB]:
+    """The cache at ``cache_path`` when it was built from the trace at ``trace_path`` (None otherwise).
+
+    Only the table of contents is read before the cache is compared with the trace (see
+    :func:`~.core.loader.toc_matches_source`): a cache planted beside the trace is not
+    inflated unless it describes that very file, and one that is invalid anyway is None.
+    """
+    handle = open(cache_path, "rb")
+    try:
+        reader = CacheReader(handle)
+        try:
+            with open_source(trace_path) as source:
+                matches = toc_matches_source(reader.toc, source, options)
+        except (OSError, ValueError):
+            matches = False  # indexing it says why it cannot be read
+        if matches:
+            return TraceDB(reader, handle)
+    except CacheError:
+        pass
+    except BaseException:
+        handle.close()
+        raise
+    handle.close()
+    return None
 
 
 # ------------------------------------------------------------------------ writing
@@ -210,14 +237,9 @@ def load_trace(
     """
     if cache_path is not None:
         if os.path.isfile(cache_path):
-            try:
-                db = open_cache(cache_path)
-            except CacheError:
-                db = None
+            db = _open_matching_cache(cache_path, trace_path, options)
             if db is not None:
-                if cache_matches(db, trace_path, options):
-                    return db, True
-                db.close()
+                return db, True
         locked: list = []
         build_cache_file(trace_path, cache_path, options, progress, cancelled, locked=locked)
         if locked:

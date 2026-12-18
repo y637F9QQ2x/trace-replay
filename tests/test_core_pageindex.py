@@ -155,3 +155,76 @@ def test_build_polls_cancellation_in_both_passes():
     calls = []
     index = PageIndex.build(pages, segs, masks, lambda: bool(calls.append(None)))
     assert len(calls) == 4 and len(index.segs) == count
+
+
+class CountingColumn:
+    """A page column that counts the entries read from it (one C-level pass over it reads them all)."""
+
+    def __init__(self, values: array) -> None:
+        self.values = values
+        self.read = 0
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, index):
+        part = self.values[index]
+        self.read += len(part) if isinstance(index, slice) else 1
+        return part
+
+    def __iter__(self):
+        for value in self.values:
+            self.read += 1
+            yield value
+
+
+def test_the_first_pass_reads_one_window_before_each_poll(monkeypatch):
+    """``sorted(set(page_column))`` ran over the whole column (16M entries) before the first poll, holding the GIL."""
+    from trace_replay.core import pageindex
+    from trace_replay.core.errors import Cancelled
+
+    monkeypatch.setattr(pageindex, "POLL_ENTRIES", 1000)
+    count = 50_000
+    column = CountingColumn(array(U64, [(entry * 7919) % 20_011 for entry in range(count)]))
+    segs = array(U32, [entry // 10 for entry in range(count)])
+    masks = [array(U64, [1] * count)]
+    calls = []
+
+    def cancelled():
+        calls.append(column.read)
+        return len(calls) == 2  # cancelled at the second poll, after the first window
+
+    with pytest.raises(Cancelled):
+        PageIndex.build(column, segs, masks, cancelled)
+    assert calls == [0, 1000]  # one window of entries between the two polls, not the whole column
+
+
+def test_many_distinct_pages_are_sorted_in_pieces_and_merged(monkeypatch):
+    from trace_replay.core import pageindex
+    from trace_replay.core.errors import Cancelled
+
+    monkeypatch.setattr(pageindex, "POLL_ENTRIES", 64)
+    rng = random.Random(11)
+    count = 5000
+    pages = array(U64, [rng.randrange(1 << 40) for _ in range(count)])
+    segs = array(U32, sorted(rng.randrange(400) for _ in range(count)))
+    masks = [array(U64, [1 << (entry % 64) for entry in range(count)])]
+    polls = []
+    index = PageIndex.build(pages, segs, masks, lambda: bool(polls.append(None)))
+    assert list(index.pages) == sorted(set(pages))
+    assert len(polls) >= 3 * (count // 64)  # both passes, and the pieces and the merge in between
+    for page in set(pages):
+        expected = sorted(seg for seg, entry_page in zip(segs, pages) if entry_page == page)
+        assert list(index.page_segments(page)) == expected
+    index.check(400)
+    first_pass = -(-count // 64)
+    for stop_at in (first_pass + 1, first_pass + count // 64 + 2):  # while sorting the pieces, then while merging
+        calls = []
+
+        def cancelled():
+            calls.append(None)
+            return len(calls) == stop_at
+
+        with pytest.raises(Cancelled):
+            PageIndex.build(pages, segs, masks, cancelled)
+        assert len(calls) == stop_at

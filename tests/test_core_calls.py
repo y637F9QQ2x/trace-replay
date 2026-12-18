@@ -303,6 +303,68 @@ def test_call_searches_can_be_cancelled():
     assert step_over_forward(x86, 6, lambda: False) == 13 and step_over_backward(x86, 13, lambda: False) == 6
 
 
+def _stdcall_trace(popped: int, logged_read: bool = True) -> str:
+    """``push 1`` at 0x401000, ``call 0x402000`` at 0x401002, the callee ``ret popped`` (``ret`` for 0)."""
+    read = ",mr=0x19fef8:07104000" if logged_read else ""
+    return ("eax=0x0,esp=0x19ff00,eip=0x401000\n"  # 0: push 1
+            "esp=0x19fefc,eip=0x401002,mw=0x19fefc:01000000\n"  # 1: call 0x402000 (returns to 0x401007)
+            "esp=0x19fef8,eip=0x402000,mw=0x19fef8:07104000\n"  # 2: ret / ret 4
+            f"esp={0x19fefc + popped:#x},eip=0x401007{read}\n"  # 3: back after the call
+            "eip=0x401008\n")
+
+
+@pytest.mark.parametrize("popped", [0, 4, 0xFFFC])
+def test_x86_callee_cleanup_returns_are_stepped_over(popped):
+    """``ret N`` (stdcall, thiscall, fastcall: every 32-bit Windows API) leaves esp N bytes above its value at the call."""
+    db = open_text(_stdcall_trace(popped), architecture="x86")
+    assert call_return(db, 1) == (0x401007, 0x19FEFC)
+    assert step_over_forward(db, 1) == 3  # not into the callee
+    assert return_from(db, 3) == 1 and step_over_backward(db, 3) == 1
+    assert step_over_forward(db, 1, lambda: False) == 3 and step_over_backward(db, 3, lambda: False) == 1
+
+
+def test_a_return_with_a_lower_or_far_higher_stack_pointer_is_another_frame():
+    # a deeper (recursive) execution of the return address has a lower esp; past 64 KiB higher is no ret N
+    for esp in (0x19FEF8, 0x19FEFC + 0x10000, 0x19FEFC + 0x10004):
+        text = _stdcall_trace(0).replace("esp=0x19fefc,eip=0x401007", f"esp={esp:#x},eip=0x401007")
+        db = open_text(text, architecture="x86")
+        assert step_over_forward(db, 1) == 2, hex(esp)
+        assert step_over_backward(db, 3) == 2, hex(esp)
+
+
+def test_a_callee_cleanup_return_without_a_logged_read_steps_back_one_instruction():
+    """Without the return's read the slot is taken as a plain ``ret``'s: no call is claimed by guesswork."""
+    db = open_text(_stdcall_trace(4, logged_read=False), architecture="x86")
+    assert step_over_forward(db, 1) == 3  # the forward search needs no read
+    assert return_from(db, 3) is None and step_over_backward(db, 3) == 2
+    plain = open_text(_stdcall_trace(0, logged_read=False), architecture="x86")
+    assert return_from(plain, 3) == 1
+
+
+def test_x64_callee_cleanup_returns_are_stepped_over():
+    text = ("rax=0x0,rsp=0x14ff00,rip=0x140001000\n"
+            "rsp=0x14fef8,rip=0x140002000,mw=0x14fef8:0510004001000000\n"  # 0: call (5 bytes)
+            "rsp=0x14ff10,rip=0x140001005,mr=0x14fef8:0510004001000000\n"  # 1: ret 0x10
+            "rip=0x140001006\n")
+    db = open_text(text, architecture="x86_64")
+    assert call_return(db, 0) == (0x140001005, 0x14FF00)
+    assert step_over_forward(db, 0) == 2 and return_from(db, 2) == 0
+
+
+@pytest.mark.parametrize("arch", ["x86", "x86_64"])
+def test_generated_callee_cleanup_calls(arch):
+    generated = tracegen.generate(arch, 3000, 21, call_share=0.08, callee_pops=0.5)
+    db = open_text(generated.text, segment_steps=50)
+    popped = [(call, ret) for call, ret in generated.calls
+              if db.registers(ret + 1).values[db.sp_index] != db.registers(call).values[db.sp_index]]
+    assert len(generated.calls) > 100 and len(popped) > 30
+    forward = sum(step_over_forward(db, call) == ret + 1 for call, ret in generated.calls)
+    backward = sum(step_over_backward(db, ret + 1) == call for call, ret in generated.calls)
+    # a random jump can land on a return address with a stack pointer that fits: allow a rare miss
+    assert forward >= 0.97 * len(generated.calls) and backward >= 0.97 * len(generated.calls)
+    assert sum(step_over_forward(db, call) == ret + 1 for call, ret in popped) >= 0.97 * len(popped)
+
+
 @pytest.mark.parametrize("arch", ["x86", "x86_64", "arm", "aarch64"])
 def test_generated_calls(arch):
     generated = tracegen.generate(arch, 3000, 9, call_share=0.08)

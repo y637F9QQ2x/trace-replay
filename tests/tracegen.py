@@ -51,8 +51,13 @@ def _fmt(value: int) -> str:
 
 def generate(arch_name: str = "x86_64", steps: int = 500, seed: int = 1, *, upper_data: bool = False,
              noise: bool = False, library_share: float = 0.1, big_accesses: bool = True,
-             call_share: float = 0.06) -> Generated:
-    """A trace of ``steps`` steps for ``arch_name`` (``x86``, ``x86_64``, ``arm``, ``aarch64``)."""
+             call_share: float = 0.06, callee_pops: float = 0.0) -> Generated:
+    """A trace of ``steps`` steps for ``arch_name`` (``x86``, ``x86_64``, ``arm``, ``aarch64``).
+
+    ``callee_pops`` is the share of x86/x86-64 returns that also pop their arguments
+    (``ret N``, as stdcall, thiscall and fastcall functions do): the stack pointer then
+    comes back 4 to 64 bytes above its value before the call.
+    """
     rng = random.Random(seed)
     arch = ARCHES[arch_name]
     size = arch.pointer_size
@@ -121,9 +126,18 @@ def generate(arch_name: str = "x86_64", steps: int = 500, seed: int = 1, *, uppe
                     changes[arch.link_register] = return_address  # restored before the return
             else:
                 slot = (old_sp - size) & mask
+                if callee_pops:
+                    # A real return jumps to the address it reads: a stack write that hit the slot
+                    # since the call (the simulation does not avoid it) is undone, as a tracer would
+                    # never show a return read that disagrees with where it went.
+                    for offset, byte in enumerate(return_address.to_bytes(size, "little")):
+                        memory[slot + offset] = byte
                 accesses.append(("mr", slot, read_bytes(slot, size)))
-            if sp != old_sp:
-                changes[arch.sp] = old_sp
+            returned_sp = old_sp
+            if callee_pops and not arch.link_register and rng.random() < callee_pops:
+                returned_sp = (old_sp + 4 * rng.randint(1, 16)) & mask  # ret N: the arguments go too
+            if sp != returned_sp:
+                changes[arch.sp] = returned_sp
             next_pc = return_address
             calls.append((call_step, executing))
         elif roll < 0.2:

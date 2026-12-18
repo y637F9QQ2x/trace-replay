@@ -16,7 +16,7 @@ from trace_replay.core.errors import CacheError, ParseError
 from trace_replay.core.indexer import MAX_SPELLING_LENGTH, IndexOptions, index_trace
 from trace_replay.core.parser import SPLIT_WINDOW, parse_line
 from trace_replay.core.segment import SegmentBuilder, decode_segment
-from trace_replay.core.source import TraceSource
+from trace_replay.core.source import TraceSource, _GzipReader
 from trace_replay.core.store import CacheWriter
 from trace_replay.core.tracedb import TraceDB
 
@@ -220,6 +220,47 @@ def test_indexing_damaged_containers():
         db.registers(db.step_count - 1)
         db.next_execution(0x401000, -1)
     assert built  # damage in unused bytes (or in the data of one line) still gives a trace
+
+
+def test_the_gzip_reader_agrees_with_the_standard_library():
+    """Damaged gzip files: the streaming reader gives the same bytes as ``gzip.decompress`` or a ParseError."""
+    rng = random.Random(1008)
+    texts = [fixture_text(name).encode("utf-8") for name in ("x86_frame.trace", "x64_wtf.trace", "aarch64_frida.trace")]
+
+    def container(data: bytes) -> bytes:
+        choice = rng.randrange(4)
+        if choice == 0:
+            return gzip.compress(data, rng.choice((1, 6, 9)))
+        if choice == 1:  # several members, some empty, with padding between them
+            cut = rng.randrange(len(data) + 1)
+            return gzip.compress(data[:cut]) + gzip.compress(b"") + bytes(rng.randrange(8)) + gzip.compress(data[cut:])
+        if choice == 2:  # a file name and a comment in the header
+            raw = bytearray(gzip.compress(data))
+            raw[3] |= 8 | 16
+            return bytes(raw[:10]) + b"run.trace\x00a comment\x00" + bytes(raw[10:])
+        return gzip.compress(data) + bytes(rng.randrange(1, 40))
+
+    agreed = 0
+    for _ in range(ITERATIONS):
+        data = container(rng.choice(texts))
+        if rng.random() < 0.6:
+            data = mutate_bytes(rng, data)
+        try:
+            expected = gzip.decompress(data)
+        except (OSError, EOFError, zlib.error):
+            expected = None
+        try:
+            mine = io.BufferedReader(_GzipReader(io.BytesIO(data))).read()
+        except ParseError:
+            mine = None
+        assert mine == expected  # the same bytes, or both refuse the file
+        agreed += expected is not None
+        try:
+            with TraceSource(io.BytesIO(data), "f") as source:
+                list(source.lines())
+        except ParseError:
+            pass
+    assert agreed > ITERATIONS // 10
 
 
 def _toc_text(raw: bytes) -> tuple:

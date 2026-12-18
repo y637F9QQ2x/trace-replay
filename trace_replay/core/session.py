@@ -43,8 +43,13 @@ HEX_WIDTH = 16
 MAX_SKIP_SEGMENTS = 4096
 """Segments searched by :meth:`TraceSession.next_mapped` before it gives up."""
 EXACT_TIMELINE_STEPS = 1 << 15
-MAX_LISTENER_ERRORS = 10
 """Traces up to this many steps shade the timeline per step; longer ones per segment."""
+MAX_LISTENER_ERRORS = 10
+EXACT_MARKER_SEGMENTS = 8
+"""Segments decoded for the run (or access) markers of the timeline; past this they are drawn
+per segment.  The sidebar redraws the timeline on the main thread whenever the instruction
+under the cursor changes (on every step with Follow on), so this stays well below what the
+segment cache holds; a script may ask for more (``exact_segments``)."""
 
 
 @dataclass(frozen=True)
@@ -256,6 +261,11 @@ class TraceSession:
 
     def next_mapped(self, forward: bool = True) -> Optional[int]:
         """The next (or previous) step whose instruction lies in the binary (skipping library code)."""
+        found = self.find_mapped(forward)
+        return None if found is None else self.seek(found)
+
+    def find_mapped(self, forward: bool = True) -> Optional[int]:
+        """The step :meth:`next_mapped` goes to (None if none); the session does not move."""
         db = self.db
         flags = self._mapped_segments()
         step = self.step + (1 if forward else -1)
@@ -267,7 +277,7 @@ class TraceSession:
                 stop = first + count if forward else first - 1
                 for candidate in range(step, stop, 1 if forward else -1):
                     if candidate >= db.pc_known_from and self.address_map.maps(db.pc(candidate)):
-                        return self.seek(candidate)
+                        return candidate
             searched += 1
             number += 1 if forward else -1
             if not 0 <= number < db.segment_count:
@@ -365,20 +375,23 @@ class TraceSession:
                                  snapshot.complete))
         return result
 
-    def timeline(self, buckets: int) -> TimelineModel:
+    def timeline(self, buckets: int, exact_segments: int = EXACT_MARKER_SEGMENTS) -> TimelineModel:
         """The timeline at ``buckets`` horizontal positions.
 
         The layers are cached separately: the shading until the mapping changes, the run
         markers until the focus changes, the access markers until the watched range
-        changes; moving through the trace only moves the cursor.
+        changes; moving through the trace only moves the cursor.  At most
+        ``exact_segments`` segments are decoded for the run markers (and for each kind of
+        access marker); past that they are drawn per segment.
         """
         db = self.db
         buckets = max(1, min(int(buckets), db.step_count, 1 << 16))
+        exact_segments = max(0, int(exact_segments))
         mapped = self._layer("mapped", (buckets, self.address_map), lambda: bytes(self._mapped_buckets(buckets)))
-        executions, exact_runs = self._layer("runs", (buckets, self.address_map, self.focus),
-                                             lambda: self._run_layer(buckets))
-        reads, writes, exact_accesses = self._layer("accesses", (buckets, self.watch),
-                                                    lambda: self._access_layer(buckets))
+        executions, exact_runs = self._layer("runs", (buckets, self.address_map, self.focus, exact_segments),
+                                             lambda: self._run_layer(buckets, exact_segments))
+        reads, writes, exact_accesses = self._layer("accesses", (buckets, self.watch, exact_segments),
+                                                    lambda: self._access_layer(buckets, exact_segments))
         marks = tuple(sorted({min(buckets - 1, mark.step * buckets // db.step_count) for mark in self.bookmarks}))
         cursor = min(buckets - 1, self.step * buckets // db.step_count)
         return TimelineModel(db.step_count, cursor, mapped, executions, reads, writes, marks,
@@ -392,18 +405,18 @@ class TraceSession:
         self._layers[name] = (key, value)
         return value
 
-    def _run_layer(self, buckets: int) -> tuple:
+    def _run_layer(self, buckets: int, exact_segments: int = EXACT_MARKER_SEGMENTS) -> tuple:
         if self.focus is None:
             return (0,) * buckets, True
-        density = self.db.execution_density(self.to_trace(self.focus), buckets)
+        density = self.db.execution_density(self.to_trace(self.focus), buckets, exact_segments)
         return density.counts, density.exact
 
-    def _access_layer(self, buckets: int) -> tuple:
+    def _access_layer(self, buckets: int, exact_segments: int = EXACT_MARKER_SEGMENTS) -> tuple:
         if self.watch is None:
             return (0,) * buckets, (0,) * buckets, True
         address, length = self.watch
-        reads = self.db.access_density(address, length, READ, buckets)
-        writes = self.db.access_density(address, length, WRITE, buckets)
+        reads = self.db.access_density(address, length, READ, buckets, exact_segments)
+        writes = self.db.access_density(address, length, WRITE, buckets, exact_segments)
         return reads.counts, writes.counts, reads.exact and writes.exact
 
     def _mapped_buckets(self, buckets: int) -> bytearray:

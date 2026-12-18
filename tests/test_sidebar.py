@@ -567,3 +567,177 @@ def test_a_failing_redraw_on_a_view_change_or_creation_stays_in_the_sidebar(bn, 
     created = binaryninjaui.Sidebar.types[-1].createWidget(None, view)
     assert created.session is session and created.status.text() == "Failed: the cache cannot be read"
     assert bn.logged("error", "the sidebar action failed")
+
+
+# -- the main thread ---------------------------------------------------------------------------
+
+
+def _spy_on_drawing(bn, widget, monkeypatch) -> list:
+    """Record each full redraw and timeline repaint with whether it ran on the main thread."""
+    drawn = []
+    for name, target in (("refresh", widget), ("update", widget.timeline), ("bind", widget)):
+        original = getattr(target, name)
+
+        def spy(original=original, name=name):
+            drawn.append((name, bn.is_main_thread()))
+            return original()
+
+        monkeypatch.setattr(target, name, spy)
+    return drawn
+
+
+def test_changes_made_on_another_thread_are_drawn_on_the_main_thread(bn, widget, controller, view, monkeypatch):
+    """A command or script moving the trace off the main thread must not touch a Qt widget there."""
+    session = attach(controller, view)
+    drawn = _spy_on_drawing(bn, widget, monkeypatch)
+    deferred = []
+    monkeypatch.setattr(bn, "execute_on_main_thread", deferred.append)
+    bn.set_main_thread(False)
+    session.seek(3)
+    session.set_focus(0x401018)
+    session.seek(4)
+    assert drawn == [] and len(deferred) == 1  # nothing drawn here; one redraw queued for the three changes
+    assert widget.step_box.value() == 0
+    bn.set_main_thread(True)
+    deferred.pop()()
+    assert drawn and drawn[0] == ("refresh", True) and all(main for _, main in drawn)
+    assert widget.step_box.value() == 4 and widget.status.text().startswith("Step 4 of 20")
+    drawn.clear()
+    bn.set_main_thread(False)
+    session.set_focus(0x401000)  # a cursor move alone repaints only the timeline
+    bn.set_main_thread(True)
+    deferred.pop()()
+    assert drawn == [("update", True)]
+
+
+def test_a_redraw_queued_for_a_closed_trace_is_dropped(bn, widget, controller, view, monkeypatch):
+    session = attach(controller, view)
+    drawn = _spy_on_drawing(bn, widget, monkeypatch)
+    deferred = []
+    monkeypatch.setattr(bn, "execute_on_main_thread", deferred.append)
+    bn.set_main_thread(False)
+    session.seek(7)
+    bn.set_main_thread(True)
+    controller.detach(view)  # on the main thread: drawn at once
+    replacement = attach(controller, view)
+    assert widget.session is replacement
+    drawn.clear()
+    (stale,) = deferred
+    stale()
+    assert drawn == []  # the queued redraw belonged to the closed trace
+    replacement.seek(2)  # and a later change from another thread queues again
+    bn.set_main_thread(False)
+    replacement.seek(3)
+    bn.set_main_thread(True)
+    assert len(deferred) == 2
+    deferred[-1]()
+    assert widget.step_box.value() == 3
+
+
+def test_a_trace_closed_on_another_thread_unbinds_on_the_main_thread(bn, widget, controller, view, monkeypatch):
+    session = attach(controller, view)
+    drawn = _spy_on_drawing(bn, widget, monkeypatch)
+    deferred = []
+    monkeypatch.setattr(bn, "execute_on_main_thread", deferred.append)
+    bn.set_main_thread(False)
+    controller.detach(view)  # a script closes the trace
+    assert widget.session is session and drawn == [] and len(deferred) == 1
+    bn.set_main_thread(True)
+    deferred.pop()()
+    assert widget.session is None and widget.status.text().startswith("No trace loaded")
+    assert drawn and all(main for _, main in drawn)
+    bn.set_main_thread(False)
+    attach(controller, view)
+    bn.set_main_thread(True)
+    other = bn.BinaryView(start=0x140000000)
+    import binaryninjaui
+
+    widget.notifyViewChanged(binaryninjaui.ViewFrame(other))  # the sidebar moved on before the main thread ran it
+    drawn.clear()
+    deferred.pop()()
+    assert drawn == [] and widget.session is None and widget.bv is other
+
+
+def test_concurrent_changes_queue_one_redraw(bn, widget, controller, view, monkeypatch):
+    """Changes arriving from a worker thread while the main thread takes the queued redraw never get stuck."""
+    import threading
+
+    session = attach(controller, view)
+    deferred = []
+    lock = threading.Lock()
+
+    def post(func):
+        with lock:
+            deferred.append(func)
+
+    monkeypatch.setattr(bn, "execute_on_main_thread", post)
+    bn.set_main_thread(False)
+
+    def worker():
+        for step in range(1, 21):
+            session.seek(step)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    bn.set_main_thread(True)
+    with lock:
+        pending = list(deferred)
+        deferred.clear()
+    for func in pending:
+        func()
+    assert len(pending) == 1 and widget.step_box.value() == 20
+    bn.set_main_thread(False)
+    session.seek(5)
+    bn.set_main_thread(True)
+    assert len(deferred) == 1  # the queue was released: the next change posts again
+    deferred.pop()()
+    assert widget.step_box.value() == 5
+
+
+# -- the work of a redraw --------------------------------------------------------------------
+
+
+def _loop_session(segments: int) -> TraceSession:
+    """``0x401000`` and ``0x401004`` alternating for ``segments`` four-step segments."""
+    from helpers import open_text
+
+    lines = ["eax=0x0,esp=0x1000,eip=0x401000"]
+    for step in range(1, 4 * segments):
+        lines.append(f"eax={step:#x},eip={0x401000 + 4 * (step & 1):#x}")
+    return TraceSession(open_text("\n".join(lines) + "\n", segment_steps=4), AddressMap(0, [(0x400000, 0x410000)]))
+
+
+def _count_decodes(monkeypatch, db) -> list:
+    decoded = []
+    original = db._segment
+    monkeypatch.setattr(db, "_segment", lambda number: decoded.append(number) or original(number))
+    return decoded
+
+
+def test_a_timeline_redraw_decodes_a_bounded_number_of_segments(bn, widget, controller, view, sidebar, monkeypatch):
+    """With Follow on, the run markers are recomputed on every step: at most a few segments may be decoded."""
+    from PySide6.QtGui import QPainter
+
+    from trace_replay.core import session as session_module
+
+    session = _loop_session(60)  # the focused instruction runs in all 60 segments
+    controller.attach(view, session)
+    widget.timeline.resize(240, 30)
+    widget.timeline.paint(QPainter())  # the shading of library code is computed once per mapping
+    decoded = _count_decodes(monkeypatch, session.db)
+    for focus in (0x401000, 0x401004, 0x401000):
+        session.set_focus(focus)
+        decoded.clear()
+        widget.timeline.paint(QPainter())
+        assert len(decoded) <= session_module.EXACT_MARKER_SEGMENTS, len(decoded)
+    assert session_module.EXACT_MARKER_SEGMENTS <= 8
+    model = session.timeline(240)
+    assert not model.exact and sum(model.executions) > 0  # drawn per segment instead
+    small = _loop_session(5)  # few segments: still exact
+    controller.attach(view, small)
+    widget.timeline.paint(QPainter())
+    small.set_focus(0x401000)
+    decoded = _count_decodes(monkeypatch, small.db)
+    widget.timeline.paint(QPainter())
+    assert small.timeline(240).exact and len(decoded) <= 5

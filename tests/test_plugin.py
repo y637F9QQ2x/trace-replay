@@ -596,3 +596,123 @@ def test_cancel_during_the_load_address_inference_stops_the_load(bn, slid_view, 
     task.start()
     assert task.finished and task.session is None
     assert adapter.CONTROLLER.session(slid_view) is None and not bn.message_boxes
+
+
+# -- the main thread ---------------------------------------------------------------------------
+
+
+def test_commands_change_the_trace_on_the_main_thread(bn, view, trace):
+    """Plugin commands run on a worker thread; the sidebar redraws on every change, so changes go to the main thread."""
+    session = loaded(bn, view, trace)
+    changes = []
+    attached = []
+    session.subscribe(lambda change: changes.append((change, bn.is_main_thread())))
+    adapter.CONTROLLER.add_listener(lambda bv: attached.append(bn.is_main_thread()))
+    bn.set_main_thread(False)  # what Binary Ninja does: commands are not run on the main thread
+    plugin.step_forward_command(view)
+    plugin.step_backward_command(view)
+    bn.queue_answers("get_int_input", 6)
+    plugin.go_to_step_command(view)
+    plugin.toggle_bookmark_command(view)
+    bn.queue_answers("get_int_input", 0)
+    plugin.go_to_step_command(view)
+    plugin.next_bookmark_command(view)
+    plugin.skip_to_binary_command(view)
+    plugin.next_execution_command(view, 0x401018)
+    bn.queue_answers("get_form_input", ["0x19ff6c", 4, 1])
+    plugin.prev_access_command(view, 0x401000)
+    bn.queue_answers("get_form_input", ["0x400000"])
+    plugin.set_base_command(view)
+    plugin.close_trace_command(view)
+    assert not bn.message_boxes
+    kinds = {change for change, _ in changes}
+    assert {"step", "bookmarks", "focus", "watch", "mapping"} <= kinds, kinds
+    assert all(on_main for _, on_main in changes), changes  # no listener ran on the worker thread
+    assert attached == [True] and adapter.CONTROLLER.session(view) is None  # Close Trace detached on the main thread
+    assert len(bn.main_thread_calls) >= 10 and not bn.is_main_thread()
+
+
+def test_headless_commands_run_where_they_are_called(bn, view, trace):
+    session = loaded(bn, view, trace)
+    bn.set_ui_enabled(False)
+    bn.set_main_thread(False)  # a script without a user interface: there is no main thread to wait for
+    before = len(bn.main_thread_calls)
+    plugin.step_forward_command(view)
+    plugin.toggle_bookmark_command(view)
+    assert session.step == 1 and 1 in session.bookmarks and len(bn.main_thread_calls) == before
+
+
+def test_a_failure_on_the_main_thread_is_reported_by_the_command(bn, view, trace, monkeypatch):
+    session = loaded(bn, view, trace)
+    bn.set_main_thread(False)
+
+    def broken(step):
+        raise ValueError("step 99 is outside the trace")
+
+    monkeypatch.setattr(session, "seek", broken)
+    bn.queue_answers("get_int_input", 99)
+    plugin.go_to_step_command(view)
+    assert "outside the trace" in bn.message_boxes[-1]["text"]
+
+
+# -- the saved trace path ------------------------------------------------------------------------
+
+
+NOT_LOCAL = [
+    "\\??\\UNC\\host\\share\\t.log", "\\??\\PIPE\\x", "/??/UNC/h/s/t", "\\??\\GLOBALROOT\\Device\\Mup\\h\\s\\t",
+    "\\??\\unc\\HOST\\share\\t.log", "\\??/Unc/host/share/t.log", "/??\\uNc\\h\\s\\t", "\\??\\C:\\traces\\t.log",
+    "\\\\host\\share\\t.log", "//host/share/t.log", "\\\\?\\C:\\t.log", "\\\\.\\pipe\\t", "/\\host\\share\\t.log",
+    "\\\\?\\UNC\\host\\share\\t.log", "\\Device\\Mup\\host\\share\\t.log", "", "t.log", "traces\\t.log",
+    "C:t.log", "C:", "\\traces\\t.log", "C:\\t\x00.log", "///host/share/t.log",
+]
+
+
+@pytest.mark.parametrize("path", NOT_LOCAL)
+def test_network_device_and_relative_paths_are_not_local(path):
+    assert not plugin.is_local_path(path, windows=True)
+    assert not plugin.is_local_path(path, windows=False)
+
+
+def test_local_absolute_paths():
+    for path in ("C:\\traces\\run.log", "c:/traces/run.log", "Z:\\a b\\c.trace"):
+        assert plugin.is_local_path(path, windows=True) and not plugin.is_local_path(path, windows=False)
+    for path in ("/home/user/run.log", "/tmp/t.trace"):
+        assert plugin.is_local_path(path, windows=False) and not plugin.is_local_path(path, windows=True)
+    for path in (None, 5, b"/tmp/t"):
+        assert not plugin.is_local_path(path, windows=False) and not plugin.is_local_path(path, windows=True)
+
+
+@pytest.mark.parametrize("path", ["\\??\\UNC\\host\\share\\t.log", "\\??\\PIPE\\x", "/??/UNC/h/s/t",
+                                  "\\??\\GLOBALROOT\\Device\\Mup\\h\\s\\t", "\\??\\uNc\\h\\s\\t", "relative\\t.log"])
+def test_reload_refuses_nt_object_paths_before_touching_them(bn, view, path, monkeypatch):
+    """``\\??\\UNC\\host\\share`` passed the old two-backslash check and opened the share with the user's credentials."""
+    touched = []
+    monkeypatch.setattr(plugin.os.path, "isfile", lambda name: touched.append(name) or False)
+    monkeypatch.setattr(plugin, "start_loading", lambda bv, name: touched.append(name))
+    _saved_path(view, path)
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    plugin.reload_trace_command(view)
+    assert "not a local absolute path" in bn.message_boxes[-1]["text"]
+    assert len(bn.message_boxes) == 1 and touched == [] and not bn.BackgroundTaskThread.started
+
+
+# -- a damaged saved slide -----------------------------------------------------------------------
+
+
+def test_a_damaged_saved_slide_is_inferred_again(bn, slid_view, trace):
+    """A saved slide that is not a number used to be reported as restored, skip inference and be saved as 0."""
+    from trace_replay.core.source import fingerprint
+
+    with open(trace, "rb") as handle:
+        key = fingerprint(handle)
+    slid_view.metadata[adapter.METADATA_KEY] = json.dumps(
+        {"format": 1, "traces": {key: {"path": trace, "slide": "0x0ff0000", "used": 1,
+                                       "bookmarks": {"format": 1, "bookmarks": [[4, "kept"]]}}}, "last": key})
+    session = loaded(bn, slid_view, trace)
+    assert session.address_map.slide == 0x10000000 - 0x400000  # inferred, as with no saved state
+    assert not bn.logged("info", "(saved)") and bn.logged("info", "binary address = trace address + 0xfc00000")
+    assert session.bookmarks.note(4) == "kept"  # the saved bookmarks still apply
+    assert adapter.remembered(slid_view, key)["slide"] == 0x10000000 - 0x400000  # and the good slide is saved
+    adapter.CONTROLLER.detach(slid_view)
+    session = loaded(bn, slid_view, trace)
+    assert session.address_map.slide == 0x10000000 - 0x400000 and bn.logged("info", "(saved)")

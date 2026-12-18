@@ -16,8 +16,9 @@ and the memory it touched.
 :func:`parse_line` never raises: a field it cannot read is counted and skipped, so one
 damaged field does not lose the rest of the line.  Empty fields (``a=1,,b=2``, which
 some tracers write when nothing changed) are ignored.  A line is split into fields one
-at a time once it is longer than :data:`SPLIT_WINDOW`, and at most
-:data:`MAX_LINE_FIELDS` of its fields are read.
+at a time once it is longer than :data:`SPLIT_WINDOW`, at most :data:`MAX_LINE_FIELDS`
+of its fields are read, and at most :data:`MAX_LINE_SCAN` (empty ones included) are
+looked at.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from typing import Iterable, Iterator
 __all__ = (
     "ACCESS_KINDS",
     "MAX_LINE_FIELDS",
+    "MAX_LINE_SCAN",
     "MAX_VALUE",
     "READ",
     "READ_WRITE",
@@ -53,6 +55,10 @@ time (one split over a 64 MiB line would hold the interpreter for seconds and bu
 millions of strings at once)."""
 MAX_LINE_FIELDS = 1 << 16
 """Non-empty fields read from one line; the rest of a longer line is skipped and counted as one bad field."""
+MAX_LINE_SCAN = 4 * MAX_LINE_FIELDS
+"""Fields of one line looked at, empty and blank ones included; past this the rest of the line
+is skipped like the fields past :data:`MAX_LINE_FIELDS` (a 64 MiB line of commas would
+otherwise be walked one empty field at a time for seconds)."""
 
 
 @dataclass(frozen=True)
@@ -125,19 +131,23 @@ def parse_line(text: str, max_access_bytes: int = 1 << 20) -> tuple:
     ``registers`` is a list of ``(lower-case name, value)``; ``accesses`` a list of
     ``(kind, address, data)`` with ``kind`` one of :data:`READ`, :data:`WRITE` and
     :data:`READ_WRITE`; ``bad_fields`` counts the fields that could not be read.  After
-    :data:`MAX_LINE_FIELDS` non-empty fields the rest of the line is skipped and counted
-    as one more bad field.
+    :data:`MAX_LINE_FIELDS` non-empty fields (or :data:`MAX_LINE_SCAN` fields of any kind)
+    the rest of the line is skipped and counted as one more bad field.
     """
     return _parse_line(text, max_access_bytes)[:3]
 
 
 def _parse_line(text: str, max_access_bytes: int) -> tuple:
-    """:func:`parse_line` plus whether the line was cut at :data:`MAX_LINE_FIELDS` fields."""
+    """:func:`parse_line` plus whether the line was cut at :data:`MAX_LINE_FIELDS` (or :data:`MAX_LINE_SCAN`) fields."""
     registers: list = []
     accesses: list = []
     bad = 0
     fields = 0
+    scanned = 0
     for field in _fields(text):
+        scanned += 1
+        if scanned > MAX_LINE_SCAN:
+            return registers, accesses, bad + 1, True
         key, separator, value = field.partition("=")
         if not separator and not field.strip():
             continue
