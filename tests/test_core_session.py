@@ -355,3 +355,24 @@ def test_search_mapped_tells_a_spent_budget_from_no_such_step(monkeypatch):
     monkeypatch.setattr(module, "MAX_SKIP_SEGMENTS", 100)
     session.seek(40)
     assert session.search_mapped(False) == (None, False)  # the whole trace searched
+
+
+def test_search_mapped_polls_cancelled_once_per_segment():
+    """Skip to Binary Code runs in a cancellable background task: the search polls before each segment."""
+    from trace_replay.core.errors import Cancelled
+
+    text = "eax=0x1,esp=0x1000,eip=0x7000\n" + "eip=0x7001\n" * 39 + "eip=0x401000\n"
+    db = open_text(text, segment_steps=4)
+    session = TraceSession(db, CODE)
+    polls = []
+    assert session.search_mapped(True, lambda: polls.append(1) or False) == (40, False)
+    assert len(polls) == db.segment_count  # one poll per segment searched (all 11)
+    polls.clear()
+    with pytest.raises(Cancelled):
+        session.search_mapped(True, lambda: polls.append(1) or len(polls) > 2)
+    assert len(polls) == 3
+    session.seek(40)
+    assert session.search_mapped(False, cancelled=lambda: False) == (None, False)
+    with pytest.raises(Cancelled):
+        session.search_mapped(False, cancelled=lambda: True)
+    assert session.step == 40  # the session does not move

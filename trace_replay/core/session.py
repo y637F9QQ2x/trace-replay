@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 from . import calls
 from .bookmarks import Bookmarks
+from .errors import Cancelled
 from .model import Access, RegisterState
 from .parser import READ, READ_WRITE, WRITE, kind_name
 from .rebase import AddressMap, SlideGuess, infer_slide
@@ -269,16 +270,19 @@ class TraceSession:
         :meth:`search_mapped` tells the two apart); the session does not move."""
         return self.search_mapped(forward)[0]
 
-    def search_mapped(self, forward: bool = True) -> tuple:
+    def search_mapped(self, forward: bool = True, cancelled: Optional[Callable[[], bool]] = None) -> tuple:
         """``(step or None, exhausted)``: :meth:`find_mapped`, and whether the search gave up after
         :data:`MAX_SKIP_SEGMENTS` segments with steps left to search (a None step then does not
-        mean that no later, or earlier, step runs code of the binary)."""
+        mean that no later, or earlier, step runs code of the binary).  ``cancelled()`` is
+        polled before each segment is searched (:class:`~.errors.Cancelled`)."""
         db = self.db
         flags = self._mapped_segments()
         step = self.step + (1 if forward else -1)
         number = db.segment_of(min(max(step, 0), db.step_count - 1))
         searched = 0
         while 0 <= step < db.step_count and searched < MAX_SKIP_SEGMENTS:
+            if cancelled is not None and cancelled():
+                raise Cancelled("the search was cancelled")
             first, count = db.segment_span(number)
             if flags[number]:
                 stop = first + count if forward else first - 1

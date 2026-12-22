@@ -314,6 +314,63 @@ def test_tables_too_large_for_a_cache_are_refused_while_indexing(tmp_path, monke
         build_cache_file(str(trace), str(cache), IndexOptions(segment_steps=1))
 
 
+def test_tables_over_budget_are_refused_as_soon_as_a_segment_shows_it(monkeypatch):
+    """The byte budget is checked while segments are sealed, not only at the end of the pass:
+    the refusal comes from _seal, with the same message, long before the last line is read."""
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", 2048)
+    sealed = []
+    original = indexer._Builder._seal
+    monkeypatch.setattr(indexer._Builder, "_seal", lambda self: sealed.append(1) or original(self))
+    finished = []
+    original_finish = indexer._Builder.finish
+    monkeypatch.setattr(indexer._Builder, "finish",
+                        lambda self, *args, **kwargs: finished.append(1) or original_finish(self, *args, **kwargs))
+    text = "eax=0x0,eip=0x10\n" + "".join(f"eip={0x1000 * i:#x},mw={0x2000 * i:#x}:00\n" for i in range(1, 2000))
+    with pytest.raises(ParseError, match="too large to index: its index tables would take more than a cache may hold"):
+        open_text(text, segment_steps=1)
+    assert finished == []  # refused during the pass
+    assert 0 < len(sealed) < 200
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", store.MAX_TABLE_BYTES)
+    monkeypatch.setattr(indexer, "MAX_BLOB_BYTES", 256)
+    sealed.clear()
+    with pytest.raises(ParseError, match="too large to index"):
+        open_text(text, segment_steps=1)
+    assert finished == [] and 0 < len(sealed) < 200
+
+
+@pytest.mark.parametrize("name", ["x86_frame.trace", "x64_wtf.trace", "aarch64_frida.trace", "arm_thumb.trace",
+                                  "x86_damaged.trace"])
+@pytest.mark.parametrize("segment_steps", [1, 3, 64])
+def test_the_early_table_estimate_never_exceeds_what_finish_measures(monkeypatch, name, segment_steps):
+    """The running estimate is a lower bound of every table finish() writes, so no trace that
+    finish() accepts is ever refused earlier."""
+    calls = []
+    original = indexer._check_table_budget
+    monkeypatch.setattr(indexer, "_check_table_budget", lambda sizes: calls.append(list(sizes)) or original(calls[-1]))
+    open_text(fixture_text(name), segment_steps=segment_steps)
+    assert len(calls) >= 2
+    *floors, actual = calls
+    for floor in floors:
+        assert len(floor) == len(actual)
+        assert all(low <= high for low, high in zip(floor, actual)), (floor, actual)
+    assert sum(floors[-1]) <= sum(actual)
+
+
+def test_the_early_table_estimate_counts_every_table(monkeypatch):
+    """Registers named after the first segment widen the checkpoints of earlier segments too."""
+    calls = []
+    original = indexer._check_table_budget
+    monkeypatch.setattr(indexer, "_check_table_budget", lambda sizes: calls.append(list(sizes)) or original(calls[-1]))
+    text = ("eax=0x0,eip=0x10,mr=0x1000:00\n" + "eip=0x11,mw=0x3000:01\n" + "eip=0x2000,ebx=0x1\n"
+            + "eip=0x2001,custom7=0x5,mr=0x5000:02\n")
+    open_text(text, segment_steps=1)
+    *floors, actual = calls
+    assert len(actual) == 16
+    for floor in floors:
+        assert all(low <= high for low, high in zip(floor, actual))
+    assert floors[-1][7] >= 8 and floors[-1][11] >= 8  # at least one distinct page of each kind
+
+
 def test_a_table_of_contents_cannot_claim_more_than_the_file_holds():
     raw = cache_bytes(fixture_text("x86_frame.trace"), segment_steps=5)
 

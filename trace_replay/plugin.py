@@ -561,16 +561,31 @@ step_over_forward_command = _step_over(True)
 step_over_backward_command = _step_over(False)
 
 
-@_command("Skip to Binary Code")
-def skip_to_binary_command(bv: Any) -> None:
-    session = _session(bv)
-    found, exhausted = session.search_mapped(True)  # the search stays in this thread; the move goes to the main thread
-    if found is None and exhausted:
-        raise ActionError(f"no code of this binary in the next {MAX_SKIP_SEGMENTS:,} segments of the trace; "
-                          "the search stopped there")
-    if found is None:
-        raise ActionError("the trace does not return to code of this binary after this step")
-    _on_main_thread(session.seek, found)
+def _skip_to_binary(forward: bool) -> Callable[[Any], None]:
+    title = "Skip to Binary Code" if forward else "Skip Back to Binary Code"
+    where = "next" if forward else "previous"
+    after = "after" if forward else "before"
+
+    @_command(title)
+    def run(bv: Any) -> None:
+        session = _session(bv)
+
+        def find(cancelled: Callable[[], bool]) -> Optional[int]:
+            found, exhausted = session.search_mapped(forward, cancelled=cancelled)
+            if found is None and exhausted:
+                raise ActionError(f"no code of this binary in the {where} {MAX_SKIP_SEGMENTS:,} segments of the "
+                                  "trace; the search stopped there")
+            return found
+
+        # the search runs in a cancellable background task; the move goes to the main thread
+        _start_search(bv, title, find, f"the trace does not return to code of this binary {after} this step")
+
+    run.__name__ = title.lower().replace(" ", "_")
+    return run
+
+
+skip_to_binary_command = _skip_to_binary(True)
+skip_back_to_binary_command = _skip_to_binary(False)
 
 
 def _execution(forward: bool) -> Callable[[Any, int], None]:
@@ -697,6 +712,8 @@ COMMANDS: tuple = (
      step_over_backward_command, _has_trace),
     ("view", MENU + "Skip to Binary Code", "Move forward to the next instruction that belongs to this binary "
      "(skipping library code)", skip_to_binary_command, _has_trace),
+    ("view", MENU + "Skip Back to Binary Code", "Move back to the previous instruction that belongs to this binary "
+     "(skipping library code)", skip_back_to_binary_command, _has_trace),
     ("address", MENU + "Next Execution Here", "Move the trace to the next time the instruction at the cursor runs",
      next_execution_command, _has_trace),
     ("address", MENU + "Previous Execution Here",

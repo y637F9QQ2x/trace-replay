@@ -215,6 +215,74 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
                 assert (path, name) in DELETE_ALLOWED, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
+DANGEROUS_OS_EXTRA = {
+    "spawnle", "spawnlp", "spawnlpe", "spawnve", "spawnvp", "spawnvpe", "execle", "execlp", "execlpe", "execvp",
+    "execvpe", "posix_spawn", "posix_spawnp", "forkpty", "kill", "killpg", "abort", "rename", "renames", "replace",
+    "truncate", "ftruncate", "symlink", "link", "chmod", "chown", "lchown",
+}
+"""More process, signal and file-changing functions of ``os``, checked however ``os`` is imported."""
+OS_ALLOWED = DELETE_ALLOWED | {(os.path.join(PACKAGE, "files.py"), "build_cache_file", "replace")}
+"""``(file, function)`` pairs (any of the functions above) or ``(file, function, name)`` triples allowed:
+the deletion of the own partial file, and the rename of the finished cache file into place."""
+
+
+def _dangerous_os_uses(tree: ast.AST) -> list:
+    """``(line, function or None, name)`` of each use of a dangerous ``os`` function: ``os.<name>(...)``
+    through any name ``os`` is bound to (``import os as o``), ``getattr(os, "<name>")`` and
+    ``from os import <name>`` (always reported: the imported name hides where it comes from)."""
+    dangerous = DANGEROUS_OS | DANGEROUS_OS_EXTRA
+    aliases = set()
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(alias.asname or alias.name for alias in node.names if alias.name == "os")
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "os":
+            found.extend((node.lineno, None, alias.name) for alias in node.names
+                         if alias.name in dangerous or alias.name == "*")
+    functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    owner = {}
+    for function in sorted(functions, key=lambda node: node.lineno):  # the innermost function wins
+        for node in ast.walk(function):
+            owner[id(node)] = function.name
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func, name = node.func, None
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in aliases:
+            name = func.attr
+        elif (isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2
+              and isinstance(node.args[0], ast.Name) and node.args[0].id in aliases
+              and isinstance(node.args[1], ast.Constant)):
+            name = node.args[1].value
+        if name in dangerous:
+            found.append((node.lineno, owner.get(id(node)), name))
+    return found
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_no_dangerous_os_calls_however_os_is_imported(path):
+    for line, function, name in _dangerous_os_uses(_tree(path)):
+        allowed = (path, function) in OS_ALLOWED and name in DANGEROUS_OS or (path, function, name) in OS_ALLOWED
+        assert allowed, f"{_rel(path)}:{line} uses os.{name}"
+
+
+def test_the_os_check_sees_aliases_from_imports_and_getattr():
+    source = (
+        "import os as o\n"
+        "from os import system, path\n"
+        "from os import kill as k\n"
+        "o.posix_spawn('x', [], {})\n"
+        "def f():\n"
+        "    getattr(o, 'replace')('a', 'b')\n"
+        "    o.path.join('a')\n"
+        "    o.fstat(0)\n"
+    )
+    uses = sorted(_dangerous_os_uses(ast.parse(source)), key=lambda use: (use[0], use[2]))
+    assert uses == [(2, None, "system"), (3, None, "kill"), (4, None, "posix_spawn"), (6, "f", "replace")]
+    allowed = [use for use in _dangerous_os_uses(_tree(os.path.join(PACKAGE, "files.py"))) if use[2] == "replace"]
+    assert [function for _, function, _ in allowed] == ["build_cache_file"]
+
+
 def _delete_on_close_uses(tree: ast.AST) -> set:
     """Line numbers of every use of a delete-on-close flag (attribute, name or string; ``hasattr`` only tests it)."""
     tests = {id(argument) for node in ast.walk(tree) if isinstance(node, ast.Call)

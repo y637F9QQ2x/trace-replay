@@ -36,7 +36,7 @@ def test_register_once(bn):
     assert plugin.register() is True
     assert plugin.register() is False
     names = bn.PluginCommand.names()
-    assert len(names) == len(plugin.COMMANDS) == 19 and len(set(names)) == 19
+    assert len(names) == len(plugin.COMMANDS) == 20 and len(set(names)) == 20
     assert all(name.startswith("Tenet Trace Explorer\\") for name in names)
     kinds = {entry["name"]: entry["kind"] for entry in bn.PluginCommand.registered}
     assert kinds["Tenet Trace Explorer\\Next Execution Here"] == "address"
@@ -90,7 +90,7 @@ def test_no_sidebar_headless(bn):
 def test_a_broken_sidebar_does_not_stop_registration(bn, monkeypatch):
     monkeypatch.setitem(sys.modules, "trace_replay.sidebar", None)  # import fails
     assert plugin.register() is True
-    assert plugin._SIDEBAR is False and len(bn.PluginCommand.registered) == 19
+    assert plugin._SIDEBAR is False and len(bn.PluginCommand.registered) == 20
     assert bn.logged("warn", "sidebar is not available")
 
 
@@ -137,7 +137,7 @@ def test_entry_point_registers_through_relative_imports(bn):
         assert module.__name__ == name and module.__package__ == name
         registered = sys.modules[f"{name}.trace_replay.plugin"]
         assert registered._REGISTERED is True
-        assert len(bn.PluginCommand.registered) == 19
+        assert len(bn.PluginCommand.registered) == 20
     finally:
         _forget(name)
 

@@ -292,11 +292,69 @@ def test_skip_to_binary_code_says_when_the_search_gave_up(bn, view, trace, monke
     from trace_replay.core.session import MAX_SKIP_SEGMENTS
 
     session = loaded(bn, view, trace)
-    monkeypatch.setattr(session, "search_mapped", lambda forward=True: (None, True))
+    monkeypatch.setattr(session, "search_mapped", lambda forward=True, cancelled=None: (None, True))
     plugin.skip_to_binary_command(view)
     text = bn.message_boxes[-1]["text"]
     assert f"no code of this binary in the next {MAX_SKIP_SEGMENTS:,} segments" in text
     assert "does not return" not in text
+    plugin.skip_back_to_binary_command(view)
+    text = bn.message_boxes[-1]["text"]
+    assert f"no code of this binary in the previous {MAX_SKIP_SEGMENTS:,} segments" in text
+    assert "does not return" not in text and not session.search_running
+
+
+def test_skip_back_to_binary_code(bn, view, trace):
+    session = loaded(bn, view, trace)
+    session.seek(0)
+    plugin.skip_back_to_binary_command(view)
+    assert "does not return to code of this binary before this step" in bn.message_boxes[-1]["text"]
+    assert bn.message_boxes[-1]["title"] == "Tenet Trace Explorer: Skip Back to Binary Code"
+    assert session.step == 0
+    session.seek(20)
+    expected = session.find_mapped(False)
+    assert expected is not None and expected < 20
+    plugin.skip_back_to_binary_command(view)
+    assert session.step == expected and session.address_map.maps(session.db.pc(expected))
+    assert plugin.skip_back_to_binary_command.__name__ == "skip_back_to_binary_code"
+    assert plugin.skip_to_binary_command.__name__ == "skip_to_binary_code"
+
+
+def test_skip_to_binary_code_runs_as_a_cancellable_background_search(bn, view, trace, monkeypatch):
+    """Skip to Binary Code searched on the command thread: no progress, no cancel, and it raced other searches."""
+    session = loaded(bn, view, trace)
+    started = len(bn.BackgroundTaskThread.started)
+    plugin.skip_to_binary_command(view)
+    plugin.skip_back_to_binary_command(view)
+    tasks = bn.BackgroundTaskThread.started[started:]
+    assert len(tasks) == 2 and all(isinstance(task, plugin.SearchTask) and task.can_cancel for task in tasks)
+    assert [task.title for task in tasks] == ["Skip to Binary Code", "Skip Back to Binary Code"]
+    assert session.step == 0 and not session.search_running  # forward to 1, then back to 0
+    session.search_running = True  # another search of this trace is still running
+    plugin.skip_to_binary_command(view)
+    assert "still running" in bn.message_boxes[-1]["text"] and session.step == 0
+    session.search_running = False
+    bn.message_boxes.clear()
+
+    def cancel_at_once(self):
+        self.cancel()
+        return True
+
+    monkeypatch.setattr(plugin.SearchTask, "_is_cancelled", cancel_at_once)
+    plugin.skip_to_binary_command(view)
+    assert session.step == 0 and not session.search_running and not bn.message_boxes
+
+
+def test_a_skip_result_that_arrives_after_the_trace_moved_is_dropped(bn, view, trace, monkeypatch):
+    session = loaded(bn, view, trace)
+    deferred = []
+    monkeypatch.setattr(plugin.bn, "execute_on_main_thread", deferred.append)
+    plugin.skip_to_binary_command(view)
+    assert session.search_running and session.step == 0
+    session.seek(5)
+    for call in deferred:
+        call()
+    assert session.step == 5 and not session.search_running
+    assert bn.logged("info", "the trace moved while the search ran")
 
 
 def test_execution_commands(bn, view, trace):

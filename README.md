@@ -107,6 +107,7 @@ in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybin
 | Step Over | On a call, moves to where it returns; otherwise one instruction forward. |
 | Step Over Backward | Right after a return, moves back to the call it returned from; otherwise one instruction back. |
 | Skip to Binary Code | Moves forward to the next instruction that belongs to the binary, skipping library code. |
+| Skip Back to Binary Code | Moves back to the previous instruction that belongs to the binary, skipping library code. |
 | Next Execution Here / Previous Execution Here | Moves to the next or previous time the instruction at the cursor runs. |
 | Next Access to Address... / Previous Access to Address... | Asks for an address, a size (1 to 65,536 bytes) and the kind of access (read or write, write, read) and moves to the next or previous instruction that accesses it. |
 | Set Trace Base... | Says where the binary was loaded in the traced process (the address of its first byte at run time). |
@@ -116,8 +117,9 @@ in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybin
 
 Navigation that finds nothing (an address never written again, an instruction that
 does not run again) says so and leaves the position unchanged. The searches behind Step
-Over, Step Over Backward, the execution and access commands (and the sidebar's buttons
-for them) and Infer Trace Base run as background tasks that can be cancelled from the
+Over, Step Over Backward, Skip to Binary Code, Skip Back to Binary Code, the execution
+and access commands (and the sidebar's buttons for them) and Infer Trace Base run as
+background tasks that can be cancelled from the
 status bar; the trace moves when the search is done, unless it was moved meanwhile.
 
 ## Steps, registers and memory
@@ -307,12 +309,19 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   never runs again, a byte never touched again) decodes every segment that touches that
   64-byte line, which can take seconds on a large trace with busy code or data next to
   it; it runs as a cancellable background task.
+* Skip to Binary Code and Skip Back to Binary Code search at most 4,096 segments (about
+  16.7 million steps with the default segment size); when no instruction of the binary
+  turns up within them, the command says that the search stopped there.
 * Call-level navigation recognises calls from their effects (a pushed return address on
   x86/x86-64, a new link register value on ARM/AArch64) and returns by the stack pointer
   coming back (on x86/x86-64 up to 65,535 bytes higher, for a callee that pops its
   arguments with `ret N`; stepping back over such a return needs the trace to log the
   return address the `ret` read); unusual control flow (exceptions, `longjmp`, tail calls
   into code that never returns) falls back to single steps.
+* Traces from the original Frida tracer of Frinet (its `legacy` branch) put each
+  instruction's own address on the line with that instruction's results; they load, but
+  this extension does not adjust for that convention, so their registers and memory
+  accesses show up one step off.
 * One trace per binary view, one thread per trace; the `.tt` files Tenet's IDA plugin
   writes are not read (load the text trace instead).
 * For traces longer than 32,768 steps the timeline shades library code per segment of

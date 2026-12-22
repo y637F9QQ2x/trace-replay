@@ -171,6 +171,17 @@ class TraceStats:
         return self.malformed_lines + self.overlong_lines + self.bad_fields + self.dropped_registers
 
 
+def _check_table_budget(sizes) -> None:
+    """Raise :class:`ParseError` when one table of ``sizes`` (bytes) exceeds :data:`~.store.MAX_BLOB_BYTES`
+    or all of them exceed :data:`~.store.MAX_TABLE_BYTES` (the limits the cache reader enforces)."""
+    total = 0
+    for size in sizes:
+        total += size
+        if size > MAX_BLOB_BYTES or total > MAX_TABLE_BYTES:
+            raise ParseError(f"the trace is too large to index: its index tables would take more than a cache "
+                             f"may hold ({MAX_BLOB_BYTES:,} bytes for one, {MAX_TABLE_BYTES:,} in all)")
+
+
 class _Builder:
     """The streaming state machine behind :func:`index_trace`."""
 
@@ -225,6 +236,9 @@ class _Builder:
         self.mem_seg = array(U32)
         self.mem_read = array(U64)
         self.mem_write = array(U64)
+        self._exec_pages_floor = 0
+        self._mem_pages_floor = 0
+        """The most distinct pages one segment executed (accessed): at least that many pages are indexed."""
 
     # -- registers ----------------------------------------------------------------
 
@@ -496,19 +510,55 @@ class _Builder:
             known_offset = segment.count
         else:
             known_offset = max(0, self.pc_known_from - segment.first)
-        for page, mask in sorted(segment.execution_pages(known_offset).items()):
+        executed = segment.execution_pages(known_offset)
+        for page, mask in sorted(executed.items()):
             self.exec_page.append(page)
             self.exec_seg.append(number)
             self.exec_mask.append(mask)
-        for page, (read, write) in sorted(segment.access_pages().items()):
+        accessed = segment.access_pages()
+        for page, (read, write) in sorted(accessed.items()):
             self.mem_page.append(page)
             self.mem_seg.append(number)
             self.mem_read.append(read)
             self.mem_write.append(write)
+        self._exec_pages_floor = max(self._exec_pages_floor, len(executed))
+        self._mem_pages_floor = max(self._mem_pages_floor, len(accessed))
         if len(self.exec_page) > MAX_INDEX_ENTRIES or len(self.mem_page) > MAX_INDEX_ENTRIES:
             raise ParseError(f"the trace touches more than {MAX_INDEX_ENTRIES:,} (segment, page) pairs; "
                              "it is too large to index")
+        _check_table_budget(self._table_floor())
         self.segment = None
+
+    def _table_floor(self) -> list:
+        """A lower bound of each table size :meth:`finish` will compute, in bytes.
+
+        Every figure is at most what :meth:`finish` measures for the same table (the
+        checkpoints are padded to the final register count, which only grows, and the
+        distinct pages are at least the most any one segment touched), so a trace refused
+        here would be refused at the end of the pass with the same message.
+        """
+        segments = len(self.seg_first)
+        executions, accesses = len(self.exec_page), len(self.mem_page)
+        exec_pages, mem_pages = self._exec_pages_floor, self._mem_pages_floor
+        seg_item, mask_item = self.exec_seg.itemsize, self.exec_mask.itemsize
+        return [
+            len(self.seg_first) * self.seg_first.itemsize,
+            len(self.seg_steps) * self.seg_steps.itemsize,
+            len(self.seg_offset) * self.seg_offset.itemsize,
+            len(self.seg_length) * self.seg_length.itemsize,
+            len(self.seg_size) * self.seg_size.itemsize,
+            segments * len(self.names) * mask_item,  # checkpoints
+            len(self.checkpoint_known) * self.checkpoint_known.itemsize,
+            exec_pages * mask_item,  # exec_pages
+            (exec_pages + 1) * mask_item,  # exec_starts
+            executions * seg_item,  # exec_segs
+            executions * mask_item,  # exec_masks
+            mem_pages * mask_item,  # mem_pages
+            (mem_pages + 1) * mask_item,  # mem_starts
+            accesses * seg_item,  # mem_segs
+            accesses * mask_item,  # mem_reads
+            accesses * mask_item,  # mem_writes
+        ]
 
     def stats(self) -> TraceStats:
         return TraceStats(
@@ -560,14 +610,9 @@ class _Builder:
             "mem_writes": memory.masks[1],
         }
         # The reader refuses a table over MAX_BLOB_BYTES and tables over MAX_TABLE_BYTES in all:
-        # a trace that needs more is refused here, before anything else is written.
-        total = 0
-        for name, values in tables.items():
-            size = len(values) * values.itemsize
-            total += size
-            if size > MAX_BLOB_BYTES or total > MAX_TABLE_BYTES:
-                raise ParseError(f"the trace is too large to index: its index tables would take more than a cache "
-                                 f"may hold ({MAX_BLOB_BYTES:,} bytes for one, {MAX_TABLE_BYTES:,} in all)")
+        # a trace that needs more is refused here, before anything else is written (and, as
+        # soon as a lower bound of the tables exceeds the budget, already in _seal).
+        _check_table_budget(len(values) * values.itemsize for values in tables.values())
         writer = self.writer
         arrays = {name: writer.array(values).to_json() for name, values in tables.items()}
         arch = self.arch
