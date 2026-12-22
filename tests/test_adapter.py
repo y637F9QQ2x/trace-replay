@@ -865,3 +865,42 @@ def test_instruction_verifier_decodes_in_the_architecture_of_the_code(bn):
             return 2
 
     assert adapter._decoding_architectures(Odd(), 0x10) == [None] and adapter.instruction_verifier(Odd())(0x10, 2)
+
+
+def test_bookmarks_that_were_not_restored_are_reported_and_kept(bn, view, session):
+    """Bookmarks past the end of the trace (or damaged) were dropped without a word on restore,
+    and the save that follows overwrote the saved ones for good."""
+    key = session.db.source_fingerprint
+    far = session.step_count + 5
+    saved = {"format": 1, "bookmarks": [[1, "one"], [far, "later"], ["x"], [far, "again"]]}
+    view.metadata[adapter.METADATA_KEY] = json.dumps(
+        {"format": 1, "traces": {key: {"path": "/t/frame.trace", "slide": 0, "bookmarks": saved, "used": 1}},
+         "last": key})
+    fresh = TraceSession(session.db, AddressMap(0, [(0x400000, 0x410000)]), "/t/frame.trace")
+    assert adapter.restore_into(view, fresh)
+    assert [mark.step for mark in fresh.bookmarks] == [1]
+    assert bn.logged("warn", "at least 3 saved bookmarks of this trace were not restored")
+    fresh.bookmarks.add(2, "two")
+    fresh.bookmarks.remove(1)
+    adapter.remember_trace(view, fresh)
+    kept = adapter.remembered(view, key)["bookmarks"]
+    assert kept == {"format": 1, "bookmarks": [[2, "two"], [far, "later"]]}  # the damaged entry is gone
+    adapter.remember_trace(view, fresh)  # saving again does not repeat them
+    assert adapter.remembered(view, key)["bookmarks"] == kept
+
+
+def test_bookmarks_of_a_newer_format_are_left_unchanged(bn, view, session):
+    key = session.db.source_fingerprint
+    newer = {"format": 2, "bookmarks": {"tree": [1, 2, 3]}}
+    view.metadata[adapter.METADATA_KEY] = json.dumps(
+        {"format": 1, "traces": {key: {"path": "/t/frame.trace", "slide": 0, "bookmarks": newer, "used": 1}},
+         "last": key})
+    assert adapter.restore_into(view, session) and len(session.bookmarks) == 0
+    assert bn.logged("warn", "bookmarks were saved by a newer Tenet Trace Explorer; they were not restored")
+    session.bookmarks.add(3, "mine")
+    adapter.remember_trace(view, session)
+    assert adapter.remembered(view, key)["bookmarks"] == newer
+    assert bn.logged("warn", "the bookmarks of this session were not saved")
+    entry = {"bookmarks": {"format": 2, "bookmarks": [1, "x", [2]]}}
+    adapter._trim_bookmarks(entry, 10_000)  # not this release's format: not trimmed (and no crash)
+    assert entry == {"bookmarks": {"format": 2, "bookmarks": [1, "x", [2]]}}

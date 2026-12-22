@@ -287,6 +287,18 @@ def test_skip_to_binary_code(bn, view, trace):
     assert session.step == 1
 
 
+def test_skip_to_binary_code_says_when_the_search_gave_up(bn, view, trace, monkeypatch):
+    """A search that stopped at MAX_SKIP_SEGMENTS was reported as "does not return to code of this binary"."""
+    from trace_replay.core.session import MAX_SKIP_SEGMENTS
+
+    session = loaded(bn, view, trace)
+    monkeypatch.setattr(session, "search_mapped", lambda forward=True: (None, True))
+    plugin.skip_to_binary_command(view)
+    text = bn.message_boxes[-1]["text"]
+    assert f"no code of this binary in the next {MAX_SKIP_SEGMENTS:,} segments" in text
+    assert "does not return" not in text
+
+
 def test_execution_commands(bn, view, trace):
     session = loaded(bn, view, trace)
     plugin.next_execution_command(view, 0x401018)

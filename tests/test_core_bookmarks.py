@@ -49,3 +49,23 @@ def test_json_round_trip_and_damage():
         assert len(Bookmarks.from_json(damaged)) == 0
     mixed = {"format": 1, "bookmarks": [[1, "ok"], [2], ["3", "x"], [-1, "x"], [4, 5], "x", (6, "tuple")]}
     assert [(m.step, m.note) for m in Bookmarks.from_json(mixed)] == [(1, "ok"), (6, "tuple")]
+
+
+def test_from_json_reports_what_it_did_not_read(monkeypatch):
+    """Skipped entries were dropped without a count, and the next save overwrote them for good."""
+    mixed = {"format": 1, "bookmarks": [[1, "ok"], [2], ["3", "x"], [-1, "x"], [4, 5], "x", [9, " far  away "]]}
+    marks = Bookmarks.from_json(mixed, step_count=5)
+    assert [(m.step, m.note) for m in marks] == [(1, "ok")]
+    assert marks.skipped == 6 and marks.unread == [[9, "far away"]] and not marks.newer_format
+    clean = Bookmarks.from_json({"format": 1, "bookmarks": [[1, "a"]]}, step_count=5)
+    assert clean.skipped == 0 and clean.unread == [] and not clean.newer_format
+    newer = Bookmarks.from_json({"format": 2, "bookmarks": [[1, "a"]]})
+    assert len(newer) == 0 and newer.newer_format
+    for unreadable in (None, [], {"format": "1"}, {"format": 0}, {"bookmarks": []}):
+        assert not Bookmarks.from_json(unreadable).newer_format
+    huge = Bookmarks.from_json({"format": 1, "bookmarks": [[1 << 70, "x"]]}, step_count=5)
+    assert huge.skipped == 1 and huge.unread == []  # too large for any trace: not kept
+    monkeypatch.setattr(module, "MAX_BOOKMARKS", 2)
+    limited = Bookmarks.from_json({"format": 1, "bookmarks": [[1, "a"], [2, "b"], [3, "c"]]})
+    assert [m.step for m in limited] == [1, 2] and limited.skipped == 1 and limited.unread == [[3, "c"]]
+    assert Bookmarks().to_json() == {"format": 1, "bookmarks": []}  # unread entries are not part of to_json

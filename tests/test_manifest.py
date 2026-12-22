@@ -60,7 +60,7 @@ def test_metadata_version_api_and_type(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.4" == __version__
+    assert manifest["version"] == "1.0.5" == __version__
 
 
 def test_name(manifest):
@@ -158,6 +158,7 @@ def test_workflows():
     for version in ("3.10", "3.11", "3.12", "3.13"):
         assert f'"{version}"' in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # cancelled macOS runners turned CI red
     release = _read(".github/workflows/release.yml")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
 

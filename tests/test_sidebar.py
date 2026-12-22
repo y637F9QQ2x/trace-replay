@@ -741,3 +741,34 @@ def test_a_timeline_redraw_decodes_a_bounded_number_of_segments(bn, widget, cont
     decoded = _count_decodes(monkeypatch, small.db)
     widget.timeline.paint(QPainter())
     assert small.timeline(240).exact and len(decoded) <= 5
+
+
+def test_a_destroyed_sidebar_stops_following_its_session(bn, widget, controller, view):
+    """A sidebar whose window closed stayed subscribed: the next step redrew deleted widgets, logged a
+    traceback and recorded a false listener error on the trace."""
+    session = attach(controller, view)
+    assert widget.session is session and widget._changed in session._listeners
+    widget.destroyed.emit(widget)
+    assert widget.session is None and widget.bv is None
+    assert widget._changed not in session._listeners
+    assert not any(reference() == widget._attached for reference in controller._listeners)
+
+    def deleted(*_args):
+        raise RuntimeError("Internal C++ object (QLabel) already deleted.")
+
+    widget.status.setText = deleted  # the widgets are gone: any call into them raises
+    session.step_forward()
+    controller.detach(view)
+    assert session.listener_errors == [] and not bn.logged("error")
+
+
+def test_a_failure_with_the_status_line_gone_does_not_escape(bn, widget):
+    def deleted(*_args):
+        raise RuntimeError("Internal C++ object (QLabel) already deleted.")
+
+    def failing():
+        raise ValueError("boom")
+
+    widget.status.setText = deleted
+    widget._run(failing)  # logged, not raised
+    assert bn.logged("error", "the sidebar action failed")

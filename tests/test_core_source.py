@@ -309,3 +309,28 @@ def test_index_trace_also_polls_by_the_compressed_position(monkeypatch):
 )
 def test_basename_is_os_independent(path, name):
     assert basename(path) == name
+
+
+def test_a_utf16_crlf_line_of_exactly_the_limit_is_one_line():
+    """The UTF-16 read stopped just after the "\\r" of such a line: its "\\n" came back as a line of
+    its own, a phantom blank line that shifted the number of every later line."""
+    text = "rip=0x1000\r\nrip=0x1004\r\n"  # 10 characters a line: 20 bytes in UTF-16
+    wide = TraceSource(io.BytesIO(text.encode("utf-16")), "t")
+    assert list(wide.lines(20)) == ["rip=0x1000\r\n", "rip=0x1004\r\n"]
+    over = "rip=0x10001\r\nrip=0x1004\r\n"
+    assert list(TraceSource(io.BytesIO(over.encode("utf-16")), "t").lines(20)) == [None, "rip=0x1004\r\n"]
+    longer = "rip=0x1000" * 5 + "1\r\nrip=0x1004\r\n"  # skipped over several reads
+    assert list(TraceSource(io.BytesIO(longer.encode("utf-16")), "t").lines(20)) == [None, "rip=0x1004\r\n"]
+    bare = "rip=0x10001\rrip=0x1004\r"  # a bare CR still ends a UTF-16 line
+    assert list(TraceSource(io.BytesIO(bare.encode("utf-16")), "t").lines(20)) == [None, "rip=0x1004\r"]
+    assert list(TraceSource(io.BytesIO("rip=0x1000\r".encode("utf-16")), "t").lines(20)) == ["rip=0x1000\r"]
+    assert list(TraceSource(io.BytesIO("rip=0x10001".encode("utf-16")), "t").lines(20)) == [None]
+    toc = index_trace(TraceSource(io.BytesIO(("rip=0x1000\r\n" * 3).encode("utf-16")), "t"), io.BytesIO(),
+                      IndexOptions(limits=ParseLimits(max_line_bytes=20)))
+    assert toc["steps"] == 3 and toc["stats"]["lines"] == 3 and toc["stats"]["blank_lines"] == 0
+
+
+def test_the_docstring_says_undecodable_utf16_is_replaced():
+    assert "undecodable UTF-16 is replaced" in TraceSource.__doc__
+    damaged = "rip=0x1000\n".encode("utf-16") + b"\x00\xd8" + "\n".encode("utf-16-le")  # a lone surrogate
+    assert list(TraceSource(io.BytesIO(damaged), "t").lines())[0] == "rip=0x1000\n"

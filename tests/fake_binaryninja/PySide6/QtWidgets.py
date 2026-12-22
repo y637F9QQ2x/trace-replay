@@ -22,6 +22,7 @@ class QWidget:
         self._font = QFont()
         self._palette = QPalette()
         self.updates = 0
+        self.destroyed = SignalInstance()
 
     def parent(self) -> Any:
         return self._parent

@@ -211,6 +211,15 @@ def _content_length(line: bytes) -> int:
     return len(line)
 
 
+def _text_content_length(line: str) -> int:
+    """The length of a line read in text mode without its line break (``\\n``, ``\\r\\n`` or ``\\r``)."""
+    if line.endswith("\r\n"):
+        return len(line) - 2
+    if line.endswith(("\n", "\r")):
+        return len(line) - 1
+    return len(line)
+
+
 def basename(path: str) -> str:
     """The last component of ``path``, splitting on both ``/`` and ``\\`` on every OS."""
     return str(path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
@@ -241,7 +250,10 @@ class TraceSource:
     """The lines of one trace file.
 
     ``raw`` must be a seekable binary file object; with ``owns`` the source closes it.
-    A damaged gzip stream or undecodable UTF-16 raises :class:`ParseError`.
+    A damaged gzip stream raises :class:`ParseError`; undecodable UTF-16 is replaced (U+FFFD)
+    and the fields it damages are counted as unreadable.  A UTF-16 trace may break its lines
+    with LF, CRLF or a bare CR; any other trace only with LF or CRLF (a bare CR stays inside
+    the line, and the indexer warns about it).
     ``mtime_ns`` is the file's modification time when it is a file on disk (None otherwise).
     """
 
@@ -335,16 +347,24 @@ class TraceSource:
             yield line.decode("latin-1")
 
     def _text_lines(self, max_line_bytes: int, cancelled: Optional[Callable[[], bool]]) -> Iterator[Optional[str]]:
-        limit = max(1, max_line_bytes // 2) + 1  # characters: UTF-16 uses two bytes for each
+        limit = max(1, max_line_bytes // 2)  # characters: UTF-16 uses two bytes for each
+        size = limit + 2  # a line of limit characters and its "\r\n" in one read
         readline = self._text.readline
+        cut_after_cr = False
+        """The last read stopped at ``size`` just after a "\r": a "\n" read next ends that line."""
         while True:
-            line = readline(limit)
+            line = readline(size)
             if not line:
                 return
-            if len(line) >= limit and not line.endswith(("\n", "\r")):
+            if cut_after_cr:
+                cut_after_cr = False
+                if line == "\n":
+                    continue
+            if _text_content_length(line) > limit:  # the line break does not count, as in byte mode
                 while line and not line.endswith(("\n", "\r")):
                     self._poll(cancelled)
-                    line = readline(limit)
+                    line = readline(size)
+                cut_after_cr = len(line) == size and line.endswith("\r")
                 yield None
                 continue
             yield line

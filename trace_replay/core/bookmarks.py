@@ -25,11 +25,20 @@ def _clean_note(note: Any) -> str:
 
 
 class Bookmarks:
-    """A sorted set of bookmarked steps, each with a note."""
+    """A sorted set of bookmarked steps, each with a note.
+
+    After :meth:`from_json`, ``skipped`` is the number of saved entries that were not read,
+    ``unread`` those of them that are well formed (a step past the trace or past
+    :data:`MAX_BOOKMARKS`, kept so saving can write them back), and ``newer_format`` whether
+    the saved bookmarks are in a newer format than this release reads (none are read then).
+    """
 
     def __init__(self, items: Any = ()) -> None:
         self._notes: dict = {}
         self._steps: list = []
+        self.skipped = 0
+        self.unread: list = []
+        self.newer_format = False
         for item in items:
             if isinstance(item, Bookmark):
                 self.add(item.step, item.note)
@@ -89,20 +98,30 @@ class Bookmarks:
 
     @classmethod
     def from_json(cls, value: Any, step_count: Optional[int] = None) -> "Bookmarks":
-        """Bookmarks from :meth:`to_json` output; malformed entries (or steps past ``step_count``) are skipped."""
+        """Bookmarks from :meth:`to_json` output; malformed entries (or steps past ``step_count``) are
+        skipped and counted in ``skipped`` (see the class docstring)."""
         result = cls()
-        if not isinstance(value, dict) or value.get("format") != FORMAT:
+        if not isinstance(value, dict):
+            return result
+        version = value.get("format")
+        if version != FORMAT:
+            result.newer_format = type(version) is int and version > FORMAT
             return result
         entries = value.get("bookmarks")
         if not isinstance(entries, list):
             return result
-        for entry in entries[:MAX_BOOKMARKS]:
+        for index, entry in enumerate(entries):
             if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                result.skipped += 1
                 continue
             step, note = entry
-            if type(step) is not int or step < 0 or (step_count is not None and step >= step_count):
+            if type(step) is not int or step < 0 or not isinstance(note, str):
+                result.skipped += 1
                 continue
-            if not isinstance(note, str):
+            if index >= MAX_BOOKMARKS or (step_count is not None and step >= step_count):
+                result.skipped += 1
+                if step < 1 << 64:
+                    result.unread.append([step, _clean_note(note)])
                 continue
             result.add(step, note)
         return result

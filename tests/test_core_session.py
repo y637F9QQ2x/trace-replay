@@ -333,3 +333,25 @@ def test_timeline_layers_are_cached_separately(session, monkeypatch):
     session.set_address_map(AddressMap())
     session.timeline(21)
     assert calls == [21, 21]
+
+
+def test_search_mapped_tells_a_spent_budget_from_no_such_step(monkeypatch):
+    """find_mapped returned None both when no later step runs code of the binary and when it gave
+    up after MAX_SKIP_SEGMENTS segments: the caller could not tell the two apart."""
+    from trace_replay.core import session as module
+
+    text = "eax=0x1,esp=0x1000,eip=0x7000\n" + "eip=0x7001\n" * 39 + "eip=0x401000\n"
+    db = open_text(text, segment_steps=4)
+    assert db.segment_count == 11
+    session = TraceSession(db, CODE)
+    assert session.search_mapped(True) == (40, False) and session.find_mapped(True) == 40
+    monkeypatch.setattr(module, "MAX_SKIP_SEGMENTS", 3)
+    assert session.search_mapped(True) == (None, True) and session.find_mapped(True) is None
+    session.seek(40)
+    assert session.search_mapped(True) == (None, False)  # the end of the trace: nothing to search
+    assert session.search_mapped(False) == (None, True)
+    session.seek(39)
+    assert session.search_mapped(True) == (40, False)
+    monkeypatch.setattr(module, "MAX_SKIP_SEGMENTS", 100)
+    session.seek(40)
+    assert session.search_mapped(False) == (None, False)  # the whole trace searched

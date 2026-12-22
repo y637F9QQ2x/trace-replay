@@ -265,7 +265,14 @@ class TraceSession:
         return None if found is None else self.seek(found)
 
     def find_mapped(self, forward: bool = True) -> Optional[int]:
-        """The step :meth:`next_mapped` goes to (None if none); the session does not move."""
+        """The step :meth:`next_mapped` goes to (None if none, or none within the search budget:
+        :meth:`search_mapped` tells the two apart); the session does not move."""
+        return self.search_mapped(forward)[0]
+
+    def search_mapped(self, forward: bool = True) -> tuple:
+        """``(step or None, exhausted)``: :meth:`find_mapped`, and whether the search gave up after
+        :data:`MAX_SKIP_SEGMENTS` segments with steps left to search (a None step then does not
+        mean that no later, or earlier, step runs code of the binary)."""
         db = self.db
         flags = self._mapped_segments()
         step = self.step + (1 if forward else -1)
@@ -277,14 +284,14 @@ class TraceSession:
                 stop = first + count if forward else first - 1
                 for candidate in range(step, stop, 1 if forward else -1):
                     if candidate >= db.pc_known_from and self.address_map.maps(db.pc(candidate)):
-                        return candidate
+                        return candidate, False
             searched += 1
             number += 1 if forward else -1
             if not 0 <= number < db.segment_count:
-                break
+                return None, False
             first, count = db.segment_span(number)
             step = first if forward else first + count - 1
-        return None
+        return None, 0 <= step < db.step_count
 
     def go_to_bookmark(self, forward: bool) -> Optional[int]:
         found = self.bookmarks.next_after(self.step) if forward else self.bookmarks.prev_before(self.step)
@@ -489,14 +496,19 @@ class TraceSession:
         flags = self._mapped_segments()
         share = sum(flags) / len(flags) if len(flags) else 0.0
         lines.append(f"| Segments running code of the binary | {share:.0%} |")
+        # The fields past the limit of a cut line count as one unreadable field.
+        bad = ("at least " if stats.truncated_lines else "") + format_count(stats.bad_fields)
         problems = [
-            ("Blank lines", stats.blank_lines),
-            ("Malformed lines (skipped)", stats.malformed_lines),
-            ("Overlong lines (skipped)", stats.overlong_lines),
-            ("Unreadable fields (skipped)", stats.bad_fields),
-            ("Register fields dropped (too many registers)", stats.dropped_registers),
+            ("Blank lines", stats.blank_lines, format_count(stats.blank_lines)),
+            ("Malformed lines (skipped)", stats.malformed_lines, format_count(stats.malformed_lines)),
+            ("Overlong lines (skipped)", stats.overlong_lines, format_count(stats.overlong_lines)),
+            ("Unreadable fields (skipped)", stats.bad_fields, bad),
+            ("Lines cut at the field limit (the rest skipped)", stats.truncated_lines,
+             format_count(stats.truncated_lines)),
+            ("Register fields dropped (too many registers)", stats.dropped_registers,
+             format_count(stats.dropped_registers)),
         ]
-        lines.extend(f"| {label} | {format_count(count)} |" for label, count in problems if count)
+        lines.extend(f"| {label} | {text} |" for label, count, text in problems if count)
         if stats.warnings:
             lines += ["", "## Input problems", ""]
             lines.extend(f"* {warning}" for warning in stats.warnings)

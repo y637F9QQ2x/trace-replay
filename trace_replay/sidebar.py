@@ -178,6 +178,8 @@ class TraceSidebar(ui.SidebarWidget):
         """Guards ``_queued``: a worker thread queues while the main thread takes the queued redraw."""
         self._build()
         controller.add_listener(self._attached)
+        # Not a bound method: PySide6 may not call a slot of the object being destroyed.
+        self.destroyed.connect(lambda *_args: self._detach())
         self._run(self.bind)
 
     # -- construction -----------------------------------------------------------------
@@ -274,6 +276,15 @@ class TraceSidebar(ui.SidebarWidget):
                 self.memory_address = self._default_memory_address()
         self.refresh()
 
+    def _detach(self) -> None:
+        """Qt deleted the widget (its window closed): stop following the session and the
+        controller, whose changes would otherwise reach the deleted widgets.  Touches no widget."""
+        if self.session is not None:
+            self.session.unsubscribe(self._changed)
+            self.session = None
+        self.controller.remove_listener(self._attached)
+        self.bv = None
+
     def _attached(self, bv: Any) -> None:
         if self.bv is None or adapter.view_key(bv) != adapter.view_key(self.bv):
             return
@@ -341,7 +352,10 @@ class TraceSidebar(ui.SidebarWidget):
             action()
         except Exception as exc:
             adapter.log_error(f"the sidebar action failed:\n{traceback.format_exc()}")
-            self.status.setText(f"Failed: {exc}")
+            try:
+                self.status.setText(f"Failed: {exc}")
+            except Exception:  # the status line itself is gone (Qt deleted it); the error is logged
+                pass
 
     def _load(self) -> None:
         if self.bv is None:

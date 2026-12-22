@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 
 import binaryninja as bn
 
+from .core.bookmarks import FORMAT as BOOKMARKS_FORMAT
 from .core.bookmarks import MAX_BOOKMARKS, MAX_NOTE, Bookmarks
 from .core.loader import CACHE_SUFFIX
 from .core.rebase import AddressMap
@@ -461,8 +462,8 @@ def _trim_bookmarks(entry: dict, excess: int) -> None:
     bookmarks themselves, only as many as needed."""
     marks = entry.get("bookmarks")
     items = marks.get("bookmarks") if isinstance(marks, dict) else None
-    if not isinstance(items, list):
-        return
+    if not isinstance(items, list) or marks.get("format") != BOOKMARKS_FORMAT:
+        return  # bookmarks of a newer format are kept as they are
     notes = 0
     index = len(items)
     while excess > 0 and index > 0:
@@ -484,6 +485,26 @@ def _trim_bookmarks(entry: dict, excess: int) -> None:
                  f"were not saved")
 
 
+def _bookmarks_to_save(entry: Any, session: TraceSession) -> Any:
+    """The bookmarks :func:`remember_trace` saves for ``session``'s trace, whose saved entry is
+    ``entry``: the session's bookmarks, followed by the well formed saved ones it could not
+    restore (past the end of the trace or the bookmark limit), so a save never drops them.
+    Saved bookmarks of a newer format are left unchanged."""
+    saved = entry.get("bookmarks") if isinstance(entry, dict) else None
+    previous = Bookmarks.from_json(saved, session.step_count)
+    if previous.newer_format:
+        log_warn("this trace's bookmarks were saved by a newer Tenet Trace Explorer; they are left unchanged "
+                 "and the bookmarks of this session were not saved")
+        return saved
+    marks = session.bookmarks.to_json()
+    seen = set()
+    for step, note in previous.unread:
+        if step not in session.bookmarks and step not in seen:
+            seen.add(step)
+            marks["bookmarks"].append([step, note])
+    return marks
+
+
 def remember_trace(bv: Any, session: TraceSession) -> None:
     """Save the session's trace path, slide and bookmarks in the database metadata.
 
@@ -498,6 +519,7 @@ def remember_trace(bv: Any, session: TraceSession) -> None:
         return
     key = session.db.source_fingerprint
     traces = state["traces"]
+    bookmarks = _bookmarks_to_save(traces.get(key), session)
     # Each entry's rank is computed once (a sort that scanned for the minimum again for every
     # entry to drop took hours on crafted state); the new entry ranks above all of them.
     ranks = {name: _used(entry) for name, entry in traces.items()}
@@ -505,7 +527,7 @@ def remember_trace(bv: Any, session: TraceSession) -> None:
     traces[key] = {
         "path": session.trace_path,
         "slide": session.address_map.slide,
-        "bookmarks": session.bookmarks.to_json(),
+        "bookmarks": bookmarks,
         "used": used,
     }
     ranks[key] = used
@@ -629,7 +651,14 @@ def restore_saved(bv: Any, session: TraceSession) -> tuple:
     restored = type(slide) is int and 0 <= slide < 1 << 64
     if restored:
         session.set_address_map(session.address_map.with_slide(slide))
-    session.set_bookmarks(Bookmarks.from_json(entry.get("bookmarks"), session.step_count))
+    marks = Bookmarks.from_json(entry.get("bookmarks"), session.step_count)
+    if marks.newer_format:
+        log_warn("this trace's bookmarks were saved by a newer Tenet Trace Explorer; they were not restored "
+                 "(saving leaves them unchanged)")
+    elif marks.skipped:
+        log_warn(f"at least {marks.skipped:,} saved bookmarks of this trace were not restored (damaged, past the "
+                 f"end of the trace or past the bookmark limit)")
+    session.set_bookmarks(marks)
     return True, restored
 
 

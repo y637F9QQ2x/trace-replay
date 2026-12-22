@@ -260,3 +260,45 @@ def test_cancel_during_the_index_transposition_is_honoured():
     with pytest.raises(Cancelled):
         index_trace(TraceSource(io.BytesIO(text.encode("latin-1")), "t.trace"), io.BytesIO(), None, None, cancelled)
     assert pressed
+
+
+def test_lines_cut_at_the_field_limit_are_counted(monkeypatch):
+    """The fields past the limit of a line counted as one bad field, and the report showed that count as exact."""
+    from trace_replay.core import indexer as module
+    from trace_replay.core.session import TraceSession
+
+    monkeypatch.setattr(module, "MAX_LINE_FIELDS", 4)
+    text = "eax=0x1,esp=0x1000,eip=0x401000\n" + "eip=0x401001," + ",".join(["eax=0x2"] * 10) + "\n"
+    db = open_text(text, architecture="x86")
+    assert db.stats.truncated_lines == 1 and db.stats.bad_fields == 1
+    assert TraceStats.from_json(db.stats.to_json()) == db.stats
+    report = TraceSession(db).summary_markdown()
+    assert "| Unreadable fields (skipped) | at least 1 |" in report
+    assert "| Lines cut at the field limit (the rest skipped) | 1 |" in report
+    earlier = db.stats.to_json()
+    del earlier["truncated_lines"]  # a cache written by an earlier release
+    assert TraceStats.from_json(earlier).truncated_lines == 0
+    for bad in (-1, True, "1"):
+        broken = db.stats.to_json()
+        broken["truncated_lines"] = bad
+        assert TraceStats.from_json(broken) is None
+    plain = TraceSession(open_text("eip=0x401000,eax=zz\n", architecture="x86")).summary_markdown()
+    assert "| Unreadable fields (skipped) | 1 |" in plain and "Lines cut" not in plain
+
+
+def test_undecided_lines_cut_at_the_field_limit_are_counted(monkeypatch):
+    from trace_replay.core import indexer as module
+    from trace_replay.core import parser
+
+    monkeypatch.setattr(module, "MAX_LINE_FIELDS", 4)
+    monkeypatch.setattr(parser, "MAX_LINE_FIELDS", 4)
+    db = open_text("rax=0x1,rsp=0x1000,rip=0x401000," + ",".join(["rbx=0x2"] * 10) + "\nrip=0x401001\n")
+    assert db.stats.truncated_lines == 1
+
+
+def test_a_bare_carriage_return_in_a_byte_mode_line_is_reported():
+    """A trace with classic CR line breaks was read as one line, with no hint why."""
+    db = open_text("eax=0x1,esp=0x1000,eip=0x401000\neip=0x401001\reip=0x401002\n", architecture="x86")
+    assert any("line 2: holds a carriage return" in warning for warning in db.stats.warnings)
+    crlf = open_text("eax=0x1,esp=0x1000,eip=0x401000\r\neip=0x401001\r\n", architecture="x86")
+    assert not any("carriage return" in warning for warning in crlf.stats.warnings)

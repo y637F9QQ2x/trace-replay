@@ -28,7 +28,7 @@ from .core.errors import Cancelled, TraceReplayError
 from .core.indexer import IndexOptions
 from .core.parser import READ, READ_WRITE, WRITE
 from .core.rebase import AddressMap
-from .core.session import TraceSession
+from .core.session import MAX_SKIP_SEGMENTS, TraceSession
 from .core.source import basename
 from .core.textfmt import format_address, format_count, plural
 from .core.tracedb import MAX_MEMORY_WINDOW
@@ -564,7 +564,10 @@ step_over_backward_command = _step_over(False)
 @_command("Skip to Binary Code")
 def skip_to_binary_command(bv: Any) -> None:
     session = _session(bv)
-    found = session.find_mapped(True)  # the search stays in this thread; the move goes to the main thread
+    found, exhausted = session.search_mapped(True)  # the search stays in this thread; the move goes to the main thread
+    if found is None and exhausted:
+        raise ActionError(f"no code of this binary in the next {MAX_SKIP_SEGMENTS:,} segments of the trace; "
+                          "the search stopped there")
     if found is None:
         raise ActionError("the trace does not return to code of this binary after this step")
     _on_main_thread(session.seek, found)

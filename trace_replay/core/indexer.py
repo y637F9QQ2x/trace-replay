@@ -119,13 +119,16 @@ class TraceStats:
     malformed_lines: int = 0
     """Lines with no readable field (skipped)."""
     bad_fields: int = 0
-    """Unreadable fields on otherwise readable lines, and on malformed lines."""
+    """Unreadable fields on otherwise readable lines, and on malformed lines.  The fields past the
+    field limit of a line count as one, so this is a lower bound when ``truncated_lines`` > 0."""
     overlong_lines: int = 0
     accesses: int = 0
     access_bytes: int = 0
     dropped_registers: int = 0
     """Register fields skipped because the trace names more than the limit of distinct registers."""
     warnings: tuple = ()
+    truncated_lines: int = 0
+    """Lines cut at :data:`~.parser.MAX_LINE_FIELDS` (or :data:`~.parser.MAX_LINE_SCAN`) fields."""
 
     def to_json(self) -> dict:
         return {
@@ -139,6 +142,7 @@ class TraceStats:
             "access_bytes": self.access_bytes,
             "dropped_registers": self.dropped_registers,
             "warnings": list(self.warnings[:MAX_STORED_WARNINGS]),
+            "truncated_lines": self.truncated_lines,
         }
 
     @classmethod
@@ -153,6 +157,10 @@ class TraceStats:
             if type(number) is not int or number < 0:
                 return None
             numbers[name] = number
+        truncated = value.get("truncated_lines", 0)  # absent in a cache written by an earlier release
+        if type(truncated) is not int or truncated < 0:
+            return None
+        numbers["truncated_lines"] = truncated
         warnings = value.get("warnings")
         if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
             return None
@@ -189,6 +197,7 @@ class _Builder:
         self.accesses = 0
         self.access_bytes = 0
         self.dropped = 0
+        self.truncated = 0
         self.warnings: list = []
         # trace state
         self.steps = 0
@@ -287,6 +296,7 @@ class _Builder:
         self._warn(f"line {self.lines}: longer than {self.limits.max_line_bytes} bytes, skipped")
 
     def _too_many_fields(self) -> None:
+        self.truncated += 1
         self._warn(f"line {self.lines}: more than {MAX_LINE_FIELDS} fields, the rest skipped")
 
     def _tokenize(self, line: str) -> tuple:
@@ -381,6 +391,9 @@ class _Builder:
         if not line:
             self.blank += 1
             return
+        if "\r" in line:  # only a UTF-16 trace is split on a bare CR (see TraceSource)
+            self._warn(f"line {self.lines}: holds a carriage return; the lines of a trace that is not UTF-16 "
+                       "must end with LF or CRLF")
         if self.arch is not None:
             registers, accesses, bad = self._tokenize(line)
             if self._account(registers, accesses, bad):
@@ -509,6 +522,7 @@ class _Builder:
             access_bytes=self.access_bytes,
             dropped_registers=self.dropped,
             warnings=tuple(self.warnings),
+            truncated_lines=self.truncated,
         )
 
     def finish(self, source: dict, cancelled: Optional[Callable[[], bool]] = None) -> dict:
