@@ -226,17 +226,29 @@ OS_ALLOWED = DELETE_ALLOWED | {(os.path.join(PACKAGE, "files.py"), "build_cache_
 the deletion of the own partial file, and the rename of the finished cache file into place."""
 
 
+OS_MODULES = frozenset({"os", "nt", "posix"})
+"""``os`` and the platform modules it re-exports its functions from."""
+
+
 def _dangerous_os_uses(tree: ast.AST) -> list:
     """``(line, function or None, name)`` of each use of a dangerous ``os`` function: ``os.<name>(...)``
-    through any name ``os`` is bound to (``import os as o``), ``getattr(os, "<name>")`` and
-    ``from os import <name>`` (always reported: the imported name hides where it comes from)."""
+    through any name ``os`` (or ``nt``/``posix``) is bound to (``import os as o``, ``import os.path``),
+    ``getattr(os, "<name>")`` and ``from os import <name>`` (always reported: the imported name hides
+    where it comes from)."""
     dangerous = DANGEROUS_OS | DANGEROUS_OS_EXTRA
     aliases = set()
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            aliases.update(alias.asname or alias.name for alias in node.names if alias.name == "os")
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module == "os":
+            for alias in node.names:
+                top = alias.name.partition(".")[0]
+                if top not in OS_MODULES:
+                    continue
+                if alias.asname is None:  # ``import os.path`` binds ``os`` too
+                    aliases.add(top)
+                elif alias.name in OS_MODULES:  # ``import os.path as p`` binds the submodule only
+                    aliases.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module in OS_MODULES:
             found.extend((node.lineno, None, alias.name) for alias in node.names
                          if alias.name in dangerous or alias.name == "*")
     functions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -281,6 +293,23 @@ def test_the_os_check_sees_aliases_from_imports_and_getattr():
     assert uses == [(2, None, "system"), (3, None, "kill"), (4, None, "posix_spawn"), (6, "f", "replace")]
     allowed = [use for use in _dangerous_os_uses(_tree(os.path.join(PACKAGE, "files.py"))) if use[2] == "replace"]
     assert [function for _, function, _ in allowed] == ["build_cache_file"]
+
+
+def test_the_os_check_sees_submodule_imports_and_the_platform_modules():
+    """``import os.path`` binds ``os``; ``nt`` and ``posix`` hold the same functions as ``os``."""
+    source = (
+        "import os.path\n"
+        "import nt\n"
+        "from posix import kill\n"
+        "import os.path as p\n"
+        "import nt as n\n"
+        "os.kill(1, 2)\n"
+        "nt.system('x')\n"
+        "p.join('a')\n"
+        "getattr(n, 'remove')('a')\n"
+    )
+    uses = sorted(_dangerous_os_uses(ast.parse(source)), key=lambda use: (use[0], use[2]))
+    assert uses == [(3, None, "kill"), (6, None, "kill"), (7, None, "system"), (9, None, "remove")]
 
 
 def _delete_on_close_uses(tree: ast.AST) -> set:

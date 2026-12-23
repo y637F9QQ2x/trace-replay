@@ -138,7 +138,8 @@ class TraceSession:
         """Errors of listeners that were unsubscribed because they raised."""
         self.search_running = False
         """Set by the user interface while a navigation search for this trace runs in the background."""
-        self._segment_mapped: Optional[bytearray] = None
+        self._segment_mapped: Optional[tuple] = None
+        """``(address map, flags)``: the per-segment flags of :meth:`_mapped_segments` and the map they were built from."""
         self._layers: dict = {}
 
     # -- listeners ------------------------------------------------------------------
@@ -185,10 +186,19 @@ class TraceSession:
     def to_trace(self, view_address: int) -> int:
         return self.address_map.to_trace(view_address)
 
-    def _mapped_segments(self) -> bytearray:
-        if self._segment_mapped is None:
-            self._segment_mapped = self.db.segment_flags(self.address_map.maps_page)
-        return self._segment_mapped
+    def _mapped_segments(self, address_map: Optional[AddressMap] = None) -> bytearray:
+        """Per segment, whether it may run code of the binary under ``address_map`` (default: the
+        current mapping).  The flags are cached with the map they were built from, and only while
+        that map is still the session's: a background search that built them from a map that
+        :meth:`set_address_map` has since replaced neither stores nor reuses them."""
+        amap = self.address_map if address_map is None else address_map
+        cached = self._segment_mapped
+        if cached is not None and cached[0] is amap:
+            return cached[1]
+        flags = self.db.segment_flags(amap.maps_page)
+        if self.address_map is amap:
+            self._segment_mapped = (amap, flags)
+        return flags
 
     # -- position ---------------------------------------------------------------------
 
@@ -276,7 +286,8 @@ class TraceSession:
         mean that no later, or earlier, step runs code of the binary).  ``cancelled()`` is
         polled before each segment is searched (:class:`~.errors.Cancelled`)."""
         db = self.db
-        flags = self._mapped_segments()
+        amap = self.address_map  # one map for the whole search, even if the mapping changes meanwhile
+        flags = self._mapped_segments(amap)
         step = self.step + (1 if forward else -1)
         number = db.segment_of(min(max(step, 0), db.step_count - 1))
         searched = 0
@@ -287,7 +298,7 @@ class TraceSession:
             if flags[number]:
                 stop = first + count if forward else first - 1
                 for candidate in range(step, stop, 1 if forward else -1):
-                    if candidate >= db.pc_known_from and self.address_map.maps(db.pc(candidate)):
+                    if candidate >= db.pc_known_from and amap.maps(db.pc(candidate)):
                         return candidate, False
             searched += 1
             number += 1 if forward else -1

@@ -362,8 +362,9 @@ class SearchTask(bn.BackgroundTaskThread):
     """A navigation search (next/previous execution or access, step over) in a cancellable background task.
 
     ``find(cancelled)`` runs in the worker and returns a step or None.  The trace moves to
-    the result on the main thread, and only while the trace is still the view's and still
-    at the step the search started from (otherwise the result is stale and dropped).  A
+    the result on the main thread, and only while the trace is still the view's, still
+    at the step the search started from and still under the same mapping (otherwise the
+    result is stale and dropped).  A
     miss is reported with ``miss``: through ``report(text)`` on the main thread when
     given (the sidebar's status line), else in a message box.  A cancelled search ends
     silently.
@@ -379,6 +380,7 @@ class SearchTask(bn.BackgroundTaskThread):
         self.miss = miss
         self.report = report
         self.start_step = session.step
+        self.start_map = session.address_map
         self.found: Optional[int] = None
         self.missed = False
 
@@ -409,6 +411,9 @@ class SearchTask(bn.BackgroundTaskThread):
             return
         if adapter.CONTROLLER.session(self.bv) is not self.session or self.session.step != self.start_step:
             adapter.log_info(f"{self.title}: the trace moved while the search ran; its result was dropped")
+            return
+        if self.session.address_map is not self.start_map:
+            adapter.log_info(f"{self.title}: the trace base changed while the search ran; its result was dropped")
             return
         if self.found is not None:
             _guarded(self.title, self.session.seek, self.found)

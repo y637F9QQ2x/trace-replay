@@ -376,3 +376,29 @@ def test_search_mapped_polls_cancelled_once_per_segment():
     with pytest.raises(Cancelled):
         session.search_mapped(False, cancelled=lambda: True)
     assert session.step == 40  # the session does not move
+
+
+def test_mapped_flags_built_from_a_replaced_map_are_not_kept():
+    """A background Skip search builds the per-segment flags from the map it started with; when Set
+    Trace Base replaces the map meanwhile, those flags used to be cached and then used for the new map."""
+    text = "eax=0x1,esp=0x1000,eip=0x7000\n" + "eip=0x7001\n" * 39 + "eip=0x401000\n"
+    db = open_text(text, segment_steps=4)
+    session = TraceSession(db, CODE)
+    library = AddressMap(0, [(0x7000, 0x8000)])
+    original = db.segment_flags
+    replaced = []
+
+    def racing_flags(maps_page):
+        flags = original(maps_page)
+        if not replaced:  # the main thread changes the mapping while the worker builds the flags
+            replaced.append(1)
+            session.set_address_map(library)
+        return flags
+
+    db.segment_flags = racing_flags
+    assert session.search_mapped(True) == (40, False)  # the search keeps the map it started with
+    assert session.address_map is library
+    assert session.search_mapped(True) == (1, False)  # the new map, not the old map's flags
+    assert session.search_mapped(True) == (1, False)  # cached for the new map now
+    session.seek(40)
+    assert session.search_mapped(False) == (39, False)

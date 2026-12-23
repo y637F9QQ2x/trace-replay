@@ -357,6 +357,20 @@ def test_a_skip_result_that_arrives_after_the_trace_moved_is_dropped(bn, view, t
     assert bn.logged("info", "the trace moved while the search ran")
 
 
+def test_a_skip_result_that_arrives_after_the_trace_base_changed_is_dropped(bn, view, trace, monkeypatch):
+    """The result was found under the old mapping: the trace has not moved, but it is stale all the same."""
+    session = loaded(bn, view, trace)
+    deferred = []
+    monkeypatch.setattr(plugin.bn, "execute_on_main_thread", deferred.append)
+    plugin.skip_to_binary_command(view)
+    assert session.search_running and session.step == 0
+    session.set_address_map(session.address_map.with_slide(0x1000))
+    for call in deferred:
+        call()
+    assert session.step == 0 and not session.search_running
+    assert bn.logged("info", "the trace base changed while the search ran")
+
+
 def test_execution_commands(bn, view, trace):
     session = loaded(bn, view, trace)
     plugin.next_execution_command(view, 0x401018)

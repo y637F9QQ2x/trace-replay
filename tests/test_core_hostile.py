@@ -338,6 +338,18 @@ def test_tables_over_budget_are_refused_as_soon_as_a_segment_shows_it(monkeypatc
     assert finished == [] and 0 < len(sealed) < 200
 
 
+def test_a_trace_without_a_program_counter_is_refused_for_that_whatever_its_size(monkeypatch):
+    """The early budget check in _seal ran before finish() asked for the program counter, so a large
+    trace that never gives it was refused as 'too large to index' instead of for the missing pc."""
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", 2048)
+    text = "".join(f"eax={i:#x},mw={0x1000 * i:#x}:00\n" for i in range(1, 400))
+    with pytest.raises(ParseError, match="never gives the program counter"):
+        open_text(text, segment_steps=1, architecture="x86")
+    with_pc = "eax=0x0,eip=0x10\n" + text
+    with pytest.raises(ParseError, match="too large to index"):  # the budget still holds once the pc is known
+        open_text(with_pc, segment_steps=1, architecture="x86")
+
+
 @pytest.mark.parametrize("name", ["x86_frame.trace", "x64_wtf.trace", "aarch64_frida.trace", "arm_thumb.trace",
                                   "x86_damaged.trace"])
 @pytest.mark.parametrize("segment_steps", [1, 3, 64])
