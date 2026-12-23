@@ -350,6 +350,35 @@ def test_a_trace_without_a_program_counter_is_refused_for_that_whatever_its_size
         open_text(with_pc, segment_steps=1, architecture="x86")
 
 
+def test_a_trace_without_a_program_counter_over_the_budget_is_refused_early(monkeypatch):
+    """Round-2 regression: while the pc was unknown _seal skipped the budget check, so a no-pc trace
+    over the budget was read in full (every segment sealed and written) before finish() refused it."""
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", 2048)
+    sealed = []
+    original = indexer._Builder._seal
+    monkeypatch.setattr(indexer._Builder, "_seal", lambda self: sealed.append(1) or original(self))
+    finished = []
+    original_finish = indexer._Builder.finish
+    monkeypatch.setattr(indexer._Builder, "finish",
+                        lambda self, *args, **kwargs: finished.append(1) or original_finish(self, *args, **kwargs))
+    text = "".join(f"eax={i:#x},mw={0x2000 * i:#x}:00\n" for i in range(1, 2000))
+    with pytest.raises(ParseError, match=r"never gives the program counter \(eip\) in its first .* steps, "
+                                         r"and the trace is too large to index"):
+        open_text(text, segment_steps=1, architecture="x86")
+    assert finished == []  # refused during the pass
+    assert 0 < len(sealed) < 200
+    # A pc that shows up only after the budget is exceeded does not save the trace: it is refused just as early.
+    sealed.clear()
+    with pytest.raises(ParseError, match="never gives the program counter .* too large to index"):
+        open_text(text + "eip=0x10\n", segment_steps=1, architecture="x86")
+    assert finished == [] and 0 < len(sealed) < 200
+    # A small trace without a pc is still refused in finish() with the plain message.
+    monkeypatch.setattr(indexer, "MAX_TABLE_BYTES", store.MAX_TABLE_BYTES)
+    with pytest.raises(ParseError, match=r"never gives the program counter \(eip\)$"):
+        open_text("eax=0x1\neax=0x2\n", segment_steps=1, architecture="x86")
+    assert finished == [1]
+
+
 @pytest.mark.parametrize("name", ["x86_frame.trace", "x64_wtf.trace", "aarch64_frida.trace", "arm_thumb.trace",
                                   "x86_damaged.trace"])
 @pytest.mark.parametrize("segment_steps", [1, 3, 64])

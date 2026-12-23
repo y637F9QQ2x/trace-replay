@@ -526,8 +526,15 @@ class _Builder:
         if len(self.exec_page) > MAX_INDEX_ENTRIES or len(self.mem_page) > MAX_INDEX_ENTRIES:
             raise ParseError(f"the trace touches more than {MAX_INDEX_ENTRIES:,} (segment, page) pairs; "
                              "it is too large to index")
-        if self.pc_known_from is not None:  # a trace that never gives the pc is refused for that in finish()
+        try:
             _check_table_budget(self._table_floor())
+        except ParseError as exc:
+            if self.pc_known_from is not None:
+                raise
+            # The floor only grows, so this trace is refused either way: for its size if the pc
+            # shows up later, for the missing pc if it never does. Refuse now and name both.
+            raise ParseError(f"the trace never gives the program counter ({self.arch.pc}) in its first "
+                             f"{self.steps:,} steps, and {exc}") from None
         self.segment = None
 
     def _table_floor(self) -> list:
@@ -537,8 +544,8 @@ class _Builder:
         checkpoints are padded to the final register count, which only grows, and the
         distinct pages are at least the most any one segment touched), so a trace refused
         here would also be refused by the final budget check of :meth:`finish` (the same
-        ParseError).  :meth:`_seal` checks it only once the program counter is known: a
-        trace that never gives it is refused for that in :meth:`finish`, whatever its size.
+        ParseError).  While the program counter is still unknown, :meth:`_seal` refuses a
+        trace over the budget with a message that names both the missing pc and the size.
         """
         segments = len(self.seg_first)
         executions, accesses = len(self.exec_page), len(self.mem_page)
