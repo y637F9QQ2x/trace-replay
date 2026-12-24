@@ -461,7 +461,7 @@ def test_state_saved_by_an_earlier_release_past_4_mib_is_read_and_kept(bn, view,
     heavy = {"path": "/t/heavy.trace", "slide": 0x1000, "used": 1,
              "bookmarks": {"format": 1, "bookmarks": [[step, note] for step in range(MAX_BOOKMARKS)]}}
     kana = {"path": "/t/kana.trace", "slide": 0, "used": 2,  # JSON escapes each character to \uXXXX
-            "bookmarks": {"format": 1, "bookmarks": [[step, "ト" * MAX_NOTE] for step in range(1500)]}}
+            "bookmarks": {"format": 1, "bookmarks": [[step, "\u30c8" * MAX_NOTE] for step in range(1500)]}}
     light = {"path": "/t/light.trace", "slide": 0, "used": 3, "bookmarks": {"format": 1, "bookmarks": [[1, "x"]]}}
     old = {"format": 1, "traces": {"heavy": heavy, "kana": kana, "light": light}, "last": "light"}
     text = json.dumps(old)  # as 1.0.3 wrote it
