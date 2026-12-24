@@ -22,7 +22,8 @@ against the binary open in Binary Ninja.
 
 The original Frida tracer of [Frinet](https://github.com/synacktiv/frinet) (its `legacy`
 branch; the current Frinet writes its own binary format, which is not read here) places
-the program counter differently, so its traces load one step off (see Limitations).
+the program counter differently, so its registers and memory accesses show up one step
+off (see [Limitations](#limitations)).
 
 ## Relation to Tenet
 
@@ -32,9 +33,7 @@ similar: the Binary Ninja
 [plugin wish list](https://github.com/Vector35/binaryninja-api/discussions/626) (#626)
 lists "Tenet support for BN", and an initial port has been proposed to Tenet itself in
 [gaasedelen/tenet pull request #20](https://github.com/gaasedelen/tenet/pull/20).
-Tenet Trace Explorer is independent of Tenet and covers only part of what Tenet offers.
-It reads the documented trace format with its own code and does not use, replace or
-speak for Tenet.
+Tenet Trace Explorer covers only part of what Tenet offers.
 
 ## Installation
 
@@ -56,7 +55,7 @@ is required.
    **Tenet Trace** sidebar) and choose the trace. It is indexed in a background task
    (with progress and a cancel button in the status bar). By default the index is cached
    next to the trace (`trace_replay.cacheLocation`), so loading the same trace again
-   reuses it instead of reading the text again.
+   reuses it instead of indexing the trace again.
 3. The view jumps to the first instruction and highlights it. Click or drag in the
    timeline, use the buttons or the commands below to move through the trace.
 
@@ -291,7 +290,7 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   says when that limit was reached. `TraceDB.memory` and `TraceSession.memory_rows` in
   scripts look 512 segments each way by default (a `budget` argument changes it).
   The bytes each segment touches are remembered after the first look, so a repeated
-  view of the same memory does not decode those segments again.
+  view of the same memory skips the segments that touch none of its bytes.
 * A next/previous execution or access search that finds nothing (an instruction that
   never runs again, a byte never touched again) decodes every segment that touches that
   64-byte line, which can take seconds on a large trace with busy code or data next to
