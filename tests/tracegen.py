@@ -3,8 +3,8 @@
 :func:`generate` simulates a small program (straight-line code, jumps, calls and
 returns, loads, stores and read-modify-write accesses in a stack, a data area and a
 heap, some code in a "library" outside the binary) and writes the trace a tracer would
-produce for it.  :class:`Reference` reads a trace the slow, obvious way - every step's
-full state and accesses - so tests can compare
+produce for it.  :class:`Reference` reads a trace the slow, obvious way (every step's
+full state and accesses), so tests can compare
 :class:`~trace_replay.core.tracedb.TraceDB` answers with it.
 """
 

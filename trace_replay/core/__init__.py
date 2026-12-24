@@ -6,7 +6,7 @@ files for the plugin and for scripts.
 
 Modules:
 
-``parser``     the Tenet trace line format (register and memory fields), robust to damage
+``parser``     the Tenet trace line format (register and memory fields); a damaged field is skipped, not its line
 ``source``     reading trace text (plain, gzip, UTF-8 or UTF-16) one line at a time
 ``arch``       register tables for x86, x86-64, ARM and AArch64, and their detection
 ``indexer``    one streaming pass from trace text to a cache
