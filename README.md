@@ -1,9 +1,8 @@
 # Tenet Trace Explorer
 
-Explore execution traces in the text format of the
-[Tenet](https://github.com/gaasedelen/tenet) trace explorer inside Binary Ninja: scrub a
-timeline of the whole run, see the registers and memory at any instruction, and jump
-to the previous or next read or write of any address.
+Explore execution traces in [Tenet](https://github.com/gaasedelen/tenet)'s text format
+inside Binary Ninja: scrub a timeline of the whole run, see the registers and memory at
+any instruction, and jump to the previous or next read or write of any address.
 
 A Tenet trace is a text file with one line per executed instruction: the registers the
 instruction changed, then the memory it touched.
@@ -22,24 +21,20 @@ emulators and instrumentation frameworks. Tenet Trace Explorer loads such a trac
 against the binary open in Binary Ninja.
 
 The original Frida tracer of [Frinet](https://github.com/synacktiv/frinet) (its `legacy`
-branch; the current Frinet writes its own binary format, which is not read here) writes
-the same text with a different convention: it puts each instruction's own address on the
-line together with that instruction's results, where Tenet's Pin tracer and wtf put the
-address of the *next* instruction (see [Steps, registers and memory](#steps-registers-and-memory)).
-Such traces load, but this extension does not adjust for that convention, so their
-registers and memory accesses show up one step off.
+branch; the current Frinet writes its own binary format, which is not read here) places
+the program counter differently, so its traces load one step off (see Limitations).
 
-## Why
+## Relation to Tenet
 
 [Tenet](https://github.com/gaasedelen/tenet), by Markus Gaasedelen, is an IDA Pro plugin
 and the reference for exploring these traces. Binary Ninja users have asked for something
 similar: the Binary Ninja
 [plugin wish list](https://github.com/Vector35/binaryninja-api/discussions/626) (#626)
 lists "Tenet support for BN", and an initial port has been proposed to Tenet itself in
-[gaasedelen/tenet pull request #20](https://github.com/gaasedelen/tenet/pull/20). This
-extension is a modest, independent helper for Binary Ninja in the meantime: it reads the
-documented trace format with its own code, covers only part of what Tenet offers, and
-does not use, replace or speak for Tenet.
+[gaasedelen/tenet pull request #20](https://github.com/gaasedelen/tenet/pull/20).
+Tenet Trace Explorer is independent of Tenet and covers only part of what Tenet offers.
+It reads the documented trace format with its own code and does not use, replace or
+speak for Tenet.
 
 ## Installation
 
@@ -59,8 +54,9 @@ is required.
 1. Open the binary the trace was recorded from.
 2. Run **Plugins > Tenet Trace Explorer > Load Trace...** (or press **Load...** in the
    **Tenet Trace** sidebar) and choose the trace. It is indexed in a background task
-   (with progress and a cancel button in the status bar); a cache is written next to
-   it, so loading the same trace again takes a moment.
+   (with progress and a cancel button in the status bar). By default the index is cached
+   next to the trace (`trace_replay.cacheLocation`), so loading the same trace again
+   reuses it instead of reading the text again.
 3. The view jumps to the first instruction and highlights it. Click or drag in the
    timeline, use the buttons or the commands below to move through the trace.
 
@@ -69,32 +65,19 @@ is required.
 Open it from the sidebar icon (a small bar chart) on the right. It follows the view
 that is shown, so every open binary keeps its own trace.
 
-* **Timeline**: the whole trace from left to right. Darker stretches run code outside
-  the binary (libraries, the kernel). Blue marks the runs of the instruction under the
-  cursor in the disassembly, red and green the writes and reads of the selected memory,
-  yellow the bookmarks, orange the current step. Click or drag to move; the mouse wheel
-  steps one instruction.
-* **Buttons**: step back over a return, step back, step forward, step over a call,
-  previous and next run of the instruction under the cursor (or of the current one),
-  and bookmark the step.
-* **Step**: the current step number; type one and press Enter to go there.
-* **Registers**: the state before the current instruction runs; values changed by the
-  previous instruction are red. Double-click a value to show that address in the
-  memory view.
-* **Memory**: 256 bytes as the trace shows them at the current step. Green bytes are
-  read by the current instruction, red ones are written (the new value is in the
-  tooltip), grey ones are known only from a later read, and `??` means the trace has
-  not shown that byte yet. Type an address (a number, a register name such as `rsp`,
-  or a symbol of the binary) and press Enter, or click a byte to select it; then
-  **◀ Access** and **Access ▶** go to the previous or next read, write or either
-  (chosen in the list) of the selected byte.
-* **Status line**: the step, the program counter (and where it lies in the binary), and
-  what the current instruction reads and writes.
+| Part | What it shows and does |
+| --- | --- |
+| Timeline | The whole trace from left to right. Darker stretches run code outside the binary (libraries, the kernel). Blue marks the runs of the instruction under the cursor in the disassembly, red and green the writes and reads of the selected memory, yellow the bookmarks, orange the current step. Click or drag to move; the mouse wheel steps one instruction. |
+| Buttons | Step back over a return, step back, step forward, step over a call, previous and next run of the instruction under the cursor (or of the current one), and bookmark the step. |
+| Step | The current step number; type one and press Enter to go there. |
+| Registers | The state before the current instruction runs; values changed by the previous instruction are red. Double-click a value to show that address in the memory view. |
+| Memory | 256 bytes as the trace shows them at the current step. Green bytes are read by the current instruction, red ones are written (the new value is in the tooltip), grey ones are known only from a later read, and `??` means the trace has not shown that byte yet. Type an address (a number, a register name such as `rsp`, or a symbol of the binary) and press Enter, or click a byte to select it; the two Access buttons after the list then go to the previous or next read, write or either (chosen in the list) of the selected byte. |
+| Status line | The step, the program counter (and where it lies in the binary), and what the current instruction reads and writes. |
 
 ## Commands
 
 All commands are under **Plugins > Tenet Trace Explorer**, in the command palette and
-in the right-click menu, and can be bound to keys (**Edit > Preferences > Keybindings**).
+in the right-click menu, and can be bound to keys under Edit > Preferences > Keybindings.
 
 | Command | What it does |
 | --- | --- |
@@ -119,8 +102,8 @@ Navigation that finds nothing (an address never written again, an instruction th
 does not run again) says so and leaves the position unchanged. The searches behind Step
 Over, Step Over Backward, Skip to Binary Code, Skip Back to Binary Code, the execution
 and access commands (and the sidebar's buttons for them) and Infer Trace Base run as
-background tasks that can be cancelled from the
-status bar; the trace moves when the search is done, unless it was moved meanwhile.
+background tasks that can be cancelled from the status bar; the trace moves when the
+search is done, unless it was moved meanwhile.
 
 ## Steps, registers and memory
 
@@ -160,9 +143,12 @@ On the first load the extension finds that offset: it tries the page-aligned off
 that put the executed code inside the binary's executable segments and checks each
 against the binary with instruction lengths taken from the trace (two consecutive
 program counters 1 to 15 bytes apart give the length of the first instruction), keeping
-the offset whose lengths match. When no offset fits well enough, trace addresses are
-taken as they are and the log says that the load address was not inferred;
-**Set Trace Base...** then sets it by hand.
+the offset whose lengths match. An offset is accepted when it puts at least a quarter of
+the executed code inside the binary and at least three quarters of the checked
+instruction lengths match (with no length to check, only offset 0 with at least half of
+the code inside the binary). Otherwise trace addresses are taken as they are and the
+log says that the load address was not inferred; **Set Trace Base...** then sets it by
+hand.
 
 Code outside the binary (shared libraries, the kernel) has no counterpart in the view:
 the view does not move while the trace runs there, and the timeline shades it. The
@@ -174,8 +160,9 @@ number (`add`, `_add`, `face`) is read as the binary's symbol when it has one; w
 The offset and the bookmarks are saved in the database, per trace, and restored when the
 same trace is loaded again (an offset that cannot be read is worked out again instead).
 At most 32 traces are kept per database (the least recently used go first), each with at
-most 10,000 bookmarks whose notes hold up to 500 characters. Saved state longer than that
-can make (about 1.9 GB) was not written by this extension: it is neither read nor replaced.
+most 10,000 bookmarks whose notes hold up to 500 characters. Saved state larger than
+these limits can produce (about 1.9 GB) did not come from this extension; it is left in
+the database unread and unchanged.
 
 ## Large traces
 
@@ -209,19 +196,19 @@ empty ones; a long line is split one field at a time. A gzip file is read a piec
 time (so loading it can be cancelled anywhere), with header fields of at most 64 KiB and
 at most 1,024 empty members in a row. Register names beyond the 64 kept are not
 remembered, at most 16,384 fields or 8 MiB of memory data are held while the
-architecture is being
-detected, and a segment is closed by its encoded size (register changes and access
-records included), not only by its step count. The page index costs a few dozen bytes
-per (segment, page) pair while reading and about a hundred more per distinct page at the
-end, so a trace that touches more than 16,777,216 (segment, page) pairs is refused with
-an error instead of running out of memory. A cache file is checked before anything in
-it is decompressed: its table of contents may hold at most 1 MiB, a segment at most
-256 MiB and no more steps than the segment size it was written with, each table at most
-256 MiB and all the tables loaded on opening at most 512 MiB together (a trace that would
-need more is refused while it is indexed). A cache found beside a trace is compared with
-that trace from its table of contents alone, before any table is decompressed, and one
-that does not fit, is damaged or does not fit in memory is replaced by indexing the trace
-again.
+architecture is being detected, and a segment is closed by its encoded size (register
+changes and access records included), not only by its step count. The page index costs
+a few dozen bytes per (segment, page) pair while reading and about a hundred more per
+distinct page at the end, so a trace that touches more than 16,777,216 (segment, page)
+pairs is refused with an error instead of running out of memory.
+
+A cache file is checked before anything in it is decompressed: its table of contents may
+hold at most 1 MiB, a segment at most 256 MiB and no more steps than the segment size it
+was written with, each table at most 256 MiB and all the tables loaded on opening at
+most 512 MiB together (a trace that would need more is refused while it is indexed). A
+cache found beside a trace is compared with that trace from its table of contents alone,
+before any table is decompressed, and one that does not fit, is damaged or does not fit
+in memory is replaced by indexing the trace again.
 
 ## Trace format details
 
@@ -230,9 +217,9 @@ again.
   with or without `0x`, at most 64 bits.
 * `mr=`, `mw=` and `mrw=` give a hex address, a colon and the bytes as hex digit pairs
   (upper or lower case).
-* A line with no readable field is skipped and counted; a damaged field is skipped
-  without losing the rest of its line; lines over 64 MiB, accesses over 1 MiB and the
-  fields of a line past the first 65,536 are skipped. The **Trace Summary** lists the
+* A line with no readable field is skipped and counted, while a damaged field is dropped
+  and the rest of its line is still read. Accesses over 1 MiB are skipped too (the line and
+  field limits are under [Large traces](#large-traces)). The **Trace Summary** lists the
   first problems with their line numbers.
 * Plain text (ASCII or UTF-8, with or without a byte-order mark), UTF-16 with a
   byte-order mark, and gzip-compressed files are read.
@@ -279,7 +266,7 @@ print(db.next_execution(0x401000, 1000))
 db.close()
 ```
 
-Inside Binary Ninja the plugin is imported under the name of its folder, so in the
+Inside Binary Ninja the extension is imported under the name of its folder, so in the
 Python console the loaded trace of the current view is reached through `sys.modules`:
 
 ```python
@@ -303,8 +290,8 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   for a later read; a byte touched only further away shows `??`, and the status line
   says when that limit was reached. `TraceDB.memory` and `TraceSession.memory_rows` in
   scripts look 512 segments each way by default (a `budget` argument changes it).
-  Repeated views of the same memory are fast: the bytes each segment touches are
-  remembered after the first look.
+  The bytes each segment touches are remembered after the first look, so a repeated
+  view of the same memory does not decode those segments again.
 * A next/previous execution or access search that finds nothing (an instruction that
   never runs again, a byte never touched again) decodes every segment that touches that
   64-byte line, which can take seconds on a large trace with busy code or data next to
@@ -319,9 +306,11 @@ A `TraceSession` offers `seek`, `step_forward`, `step_over_forward`, `go_to_exec
   return address the `ret` read); unusual control flow (exceptions, `longjmp`, tail calls
   into code that never returns) falls back to single steps.
 * Traces from the original Frida tracer of Frinet (its `legacy` branch) put each
-  instruction's own address on the line with that instruction's results; they load, but
-  this extension does not adjust for that convention, so their registers and memory
-  accesses show up one step off.
+  instruction's own address on the line together with that instruction's results, where
+  Tenet's Pin tracer and wtf put the address of the *next* instruction (see
+  [Steps, registers and memory](#steps-registers-and-memory)). They load, but this
+  extension does not adjust for that convention, so their registers and memory accesses
+  show up one step off.
 * One trace per binary view, one thread per trace; the `.tt` files Tenet's IDA plugin
   writes are not read (load the text trace instead).
 * For traces longer than 32,768 steps the timeline shades library code per segment of
